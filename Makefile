@@ -42,8 +42,18 @@ app: helper
 		$(GUI_SRCS) -o $(BIN)/ProxyBridge.app/Contents/MacOS/ProxyBridge
 	cp Info.plist $(BIN)/ProxyBridge.app/Contents/Info.plist
 	cp $(BIN)/RDPProxyBridgeHelper $(BIN)/ProxyBridge.app/Contents/MacOS/RDPProxyBridgeHelper
+	@mkdir -p $(BIN)/ProxyBridge.app/Contents/Scripts
+	cp scripts/uninstall-helper.sh $(BIN)/ProxyBridge.app/Contents/Scripts/
+	chmod +x $(BIN)/ProxyBridge.app/Contents/Scripts/uninstall-helper.sh
 	@test -f Resources/AppIcon.icns && cp Resources/AppIcon.icns $(BIN)/ProxyBridge.app/Contents/Resources/AppIcon.icns || true
 	@echo "built: $(BIN)/ProxyBridge.app"
+
+dmg: app
+	@rm -rf $(BIN)/dmgroot && mkdir -p $(BIN)/dmgroot
+	cp -R $(BIN)/ProxyBridge.app $(BIN)/dmgroot/
+	ln -s /Applications $(BIN)/dmgroot/Applications
+	hdiutil create -volname "RDP Proxy Bridge" -srcfolder $(BIN)/dmgroot -ov -format UDZO $(BIN)/RDP-Proxy-Bridge.dmg
+	@echo "dmg: $(BIN)/RDP-Proxy-Bridge.dmg"
 
 clean:
 	rm -rf $(BIN)

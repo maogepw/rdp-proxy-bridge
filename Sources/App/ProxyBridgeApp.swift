@@ -54,9 +54,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let login = NSMenuItem(title: "开机自启", action: #selector(toggleLoginItem), keyEquivalent: "")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
-        let helper = NSMenuItem(title: "卸载特权助手", action: #selector(uninstallHelperItem), keyEquivalent: "")
-        helper.state = PfController.isHelperReachable() ? .on : .off
-        menu.addItem(helper)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出 RDP Proxy Bridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp  // terminate: 在 NSApp 上，不能指 self（否则 validate 失败灰掉）
@@ -96,18 +93,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func uninstallHelperItem(_ sender: NSMenuItem) {
-        let alert = NSAlert()
-        alert.messageText = "卸载特权助手服务？"
-        alert.informativeText = "会先清除劫持规则再卸载服务；下次开启劫持时需重新安装（再弹一次密码）。"
-        alert.addButton(withTitle: "卸载")
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        if PfController.uninstallHelper() {
-            sender.state = .off
-            NSSound.beep()   // 完成提示音
-        }
-    }
+    // 卸载特权助手不在菜单里做（防误点导致反复弹密码）；
+    // 卸载入口 = app 包内 scripts/uninstall-helper.sh（随卸载软件执行）。
 
     // MARK: - 主窗口：点红叉只隐藏，不销毁（常驻菜单栏体验）
 
