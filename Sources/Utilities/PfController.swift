@@ -41,6 +41,133 @@ final class PfController {
     static let anchorName = "rdp-proxy-bridge"
     private static let anchorFile = NSTemporaryDirectory() + "rdp-bridge-pf.rules"
 
+    // MARK: - 特权助手（LaunchDaemon，方案 A：只在安装时弹一次密码）
+
+    static let helperLabel = "local.yg.rdp-proxy-bridge.helper"
+    static let helperBin = "/Library/PrivilegedHelperTools/RDPProxyBridgeHelper"
+    static let helperPlist = "/Library/LaunchDaemons/local.yg.rdp-proxy-bridge.helper.plist"
+    static let helperSock = "/var/run/rdp-proxy-bridge.sock"
+
+    /// 向助手发一条 JSON 指令并取回应答（socket 不存在 = 立即失败，不阻塞）
+    static func helperCall(_ payload: [String: Any], timeoutSec: Int = 8) -> Result<[String: Any], Error> {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return .failure(PfError.applyFailed("socket() 失败")) }
+        defer { close(fd) }
+        var un = sockaddr_un()
+        un.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &un.sun_path) { buf in
+            memset(buf.baseAddress!, 0, buf.count)
+            let bytes = Array(helperSock.utf8)
+            for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+        }
+        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let connected: Int32 = withUnsafePointer(to: &un) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
+        }
+        if connected != 0 { return .failure(PfError.applyFailed("助手未运行")) }
+        var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        guard let reqData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return .failure(PfError.applyFailed("json 编码失败"))
+        }
+        var req = reqData
+        req.append(UInt8(ascii: "\n"))
+        let sent = req.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, 0) }
+        if sent < 0 { return .failure(PfError.applyFailed("send 失败")) }
+        var buf = [UInt8](repeating: 0, count: 65536)
+        var received = ""
+        while true {
+            let n = recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            received += String(bytes: buf[0..<n], encoding: .utf8) ?? ""
+            if received.contains("\n") { break }
+        }
+        let line = received.components(separatedBy: "\n").first ?? ""
+        guard let data = line.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return .failure(PfError.applyFailed("助手应答解析失败"))
+        }
+        if (obj["ok"] as? Bool) == true { return .success(obj) }
+        return .failure(PfError.applyFailed(obj["error"] as? String ?? "助手返回失败"))
+    }
+
+    /// 助手在跑且可用（不弹框路径）
+    static func isHelperReachable() -> Bool {
+        if case .success = helperCall(["cmd": "ping"], timeoutSec: 2) { return true }
+        return false
+    }
+
+    /// 安装助手服务：一次管理员认证完成 拷贝二进制+plist、anchor 补装、launchd 启动。
+    /// 正式运行弹一次系统密码框；PB_ADMIN_PASS 环境（测试）走 sudo -S。
+    static func installHelper() -> Bool {
+        // GUI: bundle 内 Contents/MacOS/；CLI: 与可执行文件同目录
+        var bundleHelper = Bundle.main.bundlePath + "/Contents/MacOS/RDPProxyBridgeHelper"
+        if !FileManager.default.isExecutableFile(atPath: bundleHelper),
+           let exe = Bundle.main.executablePath {
+            bundleHelper = (exe as NSString).deletingLastPathComponent + "/RDPProxyBridgeHelper"
+        }
+        guard FileManager.default.isExecutableFile(atPath: bundleHelper) else {
+            NSLog("PB-DEBUG installHelper: bundle 内无 \(bundleHelper)")
+            return false
+        }
+        let plistXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+        \t<key>Label</key><string>\(helperLabel)</string>
+        \t<key>ProgramArguments</key>
+        \t<array><string>\(helperBin)</string></array>
+        \t<key>RunAtLoad</key><true/>
+        \t<key>KeepAlive</key><true/>
+        \t<key>ProcessType</key><string>Background</string>
+        </dict>
+        </plist>
+        """
+        let cmd = """
+        mkdir -p /Library/PrivilegedHelperTools '/Library/Application Support/RDPProxyBridge' && \
+        cp \(shQuote(bundleHelper)) \(helperBin) && chmod 755 \(helperBin) && \
+        cat > \(helperPlist) <<'PLISTEOF'
+        \(plistXML)
+        PLISTEOF
+        chown root:wheel \(helperPlist) \(helperBin) && chmod 644 \(helperPlist) && \
+        grep -q 'rdr-anchor "\(anchorName)"' /etc/pf.conf || { \
+          cp /etc/pf.conf /etc/pf.conf.rdpbak && \
+          awk '/^rdr-anchor "com\\.apple\\/\\*"/ { print; print "rdr-anchor \\"\(anchorName)\\""; next } \
+               /^anchor "com\\.apple\\/\\*"/ { print; print "anchor \\"\(anchorName)\\""; next } { print }' \
+            /etc/pf.conf.rdpbak > /etc/pf.conf && \
+          if pfctl -nf /etc/pf.conf 2>/tmp/rdp-pf-check.err; then \
+            pfctl -Ef /etc/pf.conf >/dev/null 2>&1 || true; \
+          else mv /etc/pf.conf.rdpbak /etc/pf.conf; cat /tmp/rdp-pf-check.err 1>&2; exit 1; fi; } && \
+        /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; \
+        /bin/launchctl bootstrap system \(helperPlist)
+        """
+        if case .success = adminShell(cmd) {
+            // 等助手起来（launchd 拉起 + bind socket 需要一点时间）
+            for _ in 0..<20 {
+                if isHelperReachable() { NSLog("PB-DEBUG installHelper: 助手就绪"); return true }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            NSLog("PB-DEBUG installHelper: 已安装但 socket 未就绪")
+            return true   // 安装本身成功；apply 会回退 adminShell
+        }
+        return false
+    }
+
+    /// 卸载助手服务（清规则 + bootout + 删文件，一次管理员认证）
+    static func uninstallHelper() -> Bool {
+        let cmd = """
+        pfctl -a \(anchorName) -s nat 2>/dev/null | awk '/rdr on lo0/ {for(i=1;i<=NF;i++) if($i=="to") print $(i+1)}' | while read h; do pfctl -k "$h" >/dev/null 2>&1; done; \
+        pfctl -a \(anchorName) -F all >/dev/null 2>&1; \
+        /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; \
+        rm -f \(helperPlist) \(helperBin) /var/run/rdp-proxy-bridge.sock '/Library/Application Support/RDPProxyBridge/rules.json'; \
+        rmdir '/Library/Application Support/RDPProxyBridge' 2>/dev/null; true
+        """
+        if case .success = adminShell(cmd) { return true }
+        return false
+    }
+
     // MARK: - 管理员 shell（系统密码框）
 
     @discardableResult
@@ -146,8 +273,17 @@ final class PfController {
     ///   pass out route-to (lo0 <本机IP>) … port != 17890         （本机出向注入 lo0；
     //     排除防环直连的固定源端口 17890 = Forwarder.loopBreakPort，见文件头实测结论 5）
     static func apply(rules: [PfRule]) -> Result<Void, Error> {
-        guard isAnchorInstalled() else { return .failure(PfError.notInstalled) }
         guard !rules.isEmpty else { return clearRules() }
+        // 1) 特权助手路径（免认证；助手内部会自愈 anchor）
+        let helperRules: [[String: Any]] = rules.map {
+            ["target": $0.target, "port": $0.port, "localPort": $0.localPort]
+        }
+        if case .success = helperCall(["cmd": "apply", "rules": helperRules]) {
+            NSLog("PB-DEBUG PfController.apply: via helper (\(rules.count) 条)")
+            return .success(())
+        }
+        // 2) 回退：一次性管理员认证路径
+        guard isAnchorInstalled() else { return .failure(PfError.notInstalled) }
         guard let localIP = localInterfaceIP() else { return .failure(PfError.noLocalIP) }
         var lines: [String] = []
         for r in rules {
@@ -167,7 +303,13 @@ final class PfController {
 
     /// 清空 anchor 规则（关 hijack；pf 总开关保持原状不动）。同时杀掉目标残留 state。
     static func clearRules() -> Result<Void, Error> {
-        return adminShell("pfctl -a \(anchorName) -s nat 2>/dev/null | awk '/rdr on lo0/ {for(i=1;i<=NF;i++) if($i==\"to\") print $(i+1)}' | while read h; do pfctl -k \"$h\" >/dev/null 2>&1; done; pfctl -a \(anchorName) -F rules >/dev/null 2>&1; true").map { _ in () }
+        // 1) 助手路径（免认证）
+        if case .success = helperCall(["cmd": "clear"]) {
+            NSLog("PB-DEBUG PfController.clearRules: via helper")
+            return .success(())
+        }
+        // 2) 回退：一次性管理员认证
+        return adminShell("pfctl -a \(anchorName) -s nat 2>/dev/null | awk '/rdr on lo0/ {for(i=1;i<=NF;i++) if($i==\"to\") print $(i+1)}' | while read h; do pfctl -k \"$h\" >/dev/null 2>&1; done; pfctl -a \(anchorName) -F all >/dev/null 2>&1; true").map { _ in () }
     }
 
     /// 当前 anchor 内 translation 规则（调试/状态展示用；pfctl -s nat 需 root，失败返回 nil）

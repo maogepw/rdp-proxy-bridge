@@ -137,6 +137,24 @@ case "pfclear":
     case .failure(let e): print("失败: \(e.localizedDescription)"); exit(1)
     }
 
+case "helper":
+    let sub = args.count >= 2 ? args[1] : "status"
+    switch sub {
+    case "install":
+        print(PfController.installHelper() ? "助手已安装/更新" : "安装失败或取消"); exit(0)
+    case "uninstall":
+        print(PfController.uninstallHelper() ? "助手已卸载" : "卸载失败"); exit(0)
+    default:
+        if PfController.isHelperReachable() {
+            print("助手在线（免密路径可用）")
+            if case .success(let r) = PfController.helperCall(["cmd": "status"]), let nat = r["nat"] as? String {
+                print("当前规则:\n" + nat)
+            }
+        } else {
+            print("助手未运行"); exit(1)
+        }
+    }
+
 case "proxy":
     guard args.count >= 2, let (host, port) = parseHostPort(args[1]) else {
         print("需要 host:port"); exit(64)

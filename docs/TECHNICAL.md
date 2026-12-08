@@ -30,7 +30,8 @@
 | Socks5Client | `Sources/Utilities/Socks5Client.swift` | 纯 POSIX SOCKS5 客户端（IPv4/IPv6/域名三种 ATYP） |
 | ClashDetector | `Sources/Services/ClashDetector.swift` | 从 mihomo/clash 配置解析 SOCKS/mixed 端口 + 探测回退 |
 | ConnectionScanner | `Sources/Services/ConnectionScanner.swift` | 读 Windows App Core Data sqlite；目录模式读 `.rdp` 文件 |
-| PfController | `Sources/Services/PfController.swift` | pf anchor 安装、规则下发/清空、管理员提权 |
+| PfController | `Sources/Utilities/PfController.swift` | pf anchor 安装、规则下发/清空；优先走特权助手 unix socket，回退 osascript/sudo 提权 |
+| 特权助手 | `Sources/Helper/main.swift` | root LaunchDaemon：免密执行 pf 操作、开机自恢复规则（`/Library/PrivilegedHelperTools/RDPProxyBridgeHelper`） |
 | RdpExporter | `Sources/Utilities/RdpExporter.swift` | 生成指向本地桥的 `.rdp` 文件 |
 | AppState | `Sources/App/AppState.swift` | GUI 状态机、状态持久化、启动恢复 |
 | 菜单栏/单实例 | `Sources/App/ProxyBridgeApp.swift` | NSStatusItem、窗口复用、SMAppService |
@@ -59,11 +60,16 @@ pass out route-to (lo0 <本机出口IP>) inet proto tcp from any port != 17890 t
   - `rdr-anchor "rdp-proxy-bridge"`（放在 com.apple 的 rdr-anchor 之后）
   - `anchor "rdp-proxy-bridge"`（filter 用，放在 com.apple filter anchor 之后——缺它 pass 规则 Evaluations 恒为 0）
 - 规则段顺序必须 options → normalization → queueing → translation → filtering，直接 EOF 追加会报错。
-- 管理员执行：运行时 `osascript with administrator privileges`；测试环境支持 `PB_ADMIN_PASS` 环境变量走 `sudo -S`。
+- 特权执行三级路径：
+  1. **特权助手（首选）**：`local.yg.rdp-proxy-bridge.helper` LaunchDaemon（`/Library/PrivilegedHelperTools/RDPProxyBridgeHelper`），unix socket `/var/run/rdp-proxy-bridge.sock`（chmod 666）JSON-line 协议：`{"cmd":"ping|apply|clear|status"}`。首次开启劫持时经一次管理员授权安装，之后 pf 操作全程免密；`KeepAlive` 保活，`RunAtLoad` 从 `/Library/Application Support/RDPProxyBridge/rules.json` 恢复规则（比 GUI 登录还早，登录前劫持已生效）。
+  2. 回退：运行时 `osascript with administrator privileges`（每次弹框）。
+  3. 测试环境：`PB_ADMIN_PASS` 环境变量非空 → `sudo -S`。
 
 ### 3.1 陈旧状态清理（重要教训）
 
-pf 的 keep-state 会缓存旧映射：改端口/改规则后，**旧状态会吞掉新 SYN**（表现为连接挂起或进了已死的旧桥）。`apply()` 在加载新规则前对每个目标执行 `pfctl -k <目标IP>`；`clearRules()` 从 `-s nat` 提取目标逐个 `-k` 再 `-F rules`。
+pf 的 keep-state 会缓存旧映射：改端口/改规则后，**旧状态会吞掉新 SYN**（表现为连接挂起或进了已死的旧桥）。`apply()` 在加载新规则前对每个目标执行 `pfctl -k <目标IP>`；`clearRules()` 从 `-s nat` 提取目标逐个 `-k` 再清空 anchor。
+
+**清空必须用 `-F all`**：`pfctl -a <anchor> -F rules` 只清 filter 规则，**rdr（nat）规则纹丝不动**（实测坑）——残留的 rdr 会把流量继续转向已关闭的本地桥，表现为"关了劫持反而连不上"。
 
 ## 4. 防回环设计
 

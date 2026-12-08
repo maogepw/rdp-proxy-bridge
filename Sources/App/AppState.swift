@@ -164,10 +164,19 @@ final class AppState: ObservableObject {
 
     // MARK: - pf 劫持模式
 
-    /// 打开/关闭端口劫持（会弹系统管理员密码框）。
+    /// 打开/关闭端口劫持。首次开启弹一次管理员密码安装特权助手服务，
+    /// 之后全部走助手免密（与 Clash 行为一致）。
     func toggleHijack(on: Bool) {
         if on {
-            guard PfController.ensureAnchorInstalled() else {
+            if !PfController.isHelperReachable() {
+                log("🛠 安装特权助手服务（需要一次管理员密码）…")
+                guard PfController.installHelper() else {
+                    log("⚠️ 助手服务安装失败或已取消")
+                    return
+                }
+                log("✅ 助手服务已安装 — 以后不再询问密码")
+            }
+            guard PfController.isAnchorInstalled() || PfController.ensureAnchorInstalled() else {
                 log("⚠️ pf anchor 安装失败或已取消")
                 return
             }

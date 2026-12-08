@@ -54,6 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let login = NSMenuItem(title: "开机自启", action: #selector(toggleLoginItem), keyEquivalent: "")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
+        let helper = NSMenuItem(title: "卸载特权助手", action: #selector(uninstallHelperItem), keyEquivalent: "")
+        helper.state = PfController.isHelperReachable() ? .on : .off
+        menu.addItem(helper)
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 RDP Proxy Bridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.items.forEach { $0.target = self }
@@ -88,6 +91,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sender.state = SMAppService.mainApp.status == .enabled ? .on : .off
         } catch {
             NSSound.beep()
+        }
+    }
+
+    @objc private func uninstallHelperItem(_ sender: NSMenuItem) {
+        let alert = NSAlert()
+        alert.messageText = "卸载特权助手服务？"
+        alert.informativeText = "会先清除劫持规则再卸载服务；下次开启劫持时需重新安装（再弹一次密码）。"
+        alert.addButton(withTitle: "卸载")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if PfController.uninstallHelper() {
+            sender.state = .off
+            NSSound.beep()   // 完成提示音
         }
     }
 
