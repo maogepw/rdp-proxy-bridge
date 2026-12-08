@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# 构建产物
+build/
+*.o
+*.swiftpm/
+
+# 本地调试
+/tmp/
+*.log

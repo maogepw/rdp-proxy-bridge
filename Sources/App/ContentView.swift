@@ -1,0 +1,113 @@
+// App/ContentView.swift — 主界面
+import SwiftUI
+
+struct ContentView: View {
+    @EnvironmentObject var state: AppState
+    @State private var showAddSheet = false
+    @State private var showLogs = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            clashBar
+            Divider()
+            deviceList
+            Divider()
+            bottomBar
+        }
+        .frame(minWidth: 560, minHeight: 420)
+        .onAppear { state.start() }
+        .onDisappear { state.stop() }
+        .sheet(isPresented: $showAddSheet) { AddDeviceSheet() }
+    }
+
+    // MARK: Clash 状态栏
+
+    private var clashBar: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(state.clash.status == .connected ? Color.green : Color.orange)
+                .frame(width: 9, height: 9)
+            Text(clashStatusText)
+                .font(.callout)
+            if let p = state.clash.socksPort ?? state.clash.mixedPort {
+                Text(verbatim: "SOCKS :\(p)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button { showLogs.toggle() } label: {
+                Image(systemName: showLogs ? "chevron.up" : "chevron.down")
+            }
+            .help("日志")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private var clashStatusText: String {
+        switch state.clash.status {
+        case .connected:   return "Clash 可用"
+        case .configFound: return "Clash 配置已找到，但端口未响应"
+        case .notRunning:  return "未检测到 Clash"
+        }
+    }
+
+    // MARK: 设备列表
+
+    private var deviceList: some View {
+        Group {
+            if state.devices.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 36)).foregroundStyle(.tertiary)
+                    Text("暂无连接").foregroundStyle(.secondary)
+                    Text("把 .rdp 放到 ~/Documents/RDP Files，或点右下角「添加」")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // List(data) 形式（非 List{ForEach}）；不要给行加 .id()——
+                // 强制 id 会让 swiftc 构建的行内容错乱（全部渲染成第一行）。
+                List(state.devices) { device in
+                    DeviceRow(device: device)
+                }
+                .listStyle(.inset)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if showLogs {
+                LogPanel(logs: state.logs)
+            }
+        }
+    }
+
+    // MARK: 底部工具栏
+
+    private var bottomBar: some View {
+        HStack {
+            Button("刷新") { state.refresh() }
+                .keyboardShortcut("r", modifiers: .command)
+            Toggle(isOn: Binding(
+                get: { state.hijackEnabled },
+                set: { newValue in
+                    DispatchQueue.main.async { state.toggleHijack(on: newValue) }
+                }
+            )) {
+                Label("端口劫持", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.callout)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .help("开启后 Windows App 连设备原地址也会被自动重定向进代理桥（pf rdr，需管理员授权）")
+            Spacer()
+            Button {
+                showAddSheet = true
+            } label: {
+                Label("添加连接", systemImage: "plus")
+            }
+            .keyboardShortcut("n", modifiers: .command)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.bar)
+    }
+}

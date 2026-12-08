@@ -1,0 +1,146 @@
+// Services/ConnectionScanner.swift
+// 连接发现：扫描 .rdp 文件 + Windows App（Microsoft Remote Desktop）内部 Core Data 库。
+import Foundation
+import SQLite3
+
+final class ConnectionScanner {
+    // 扫描 .rdp 的根目录（可被设置页扩展）。
+    var scanRoots: [URL] = {
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        return [
+            home.appendingPathComponent("Documents/RDP Files"),
+            home.appendingPathComponent("Documents"),
+            home.appendingPathComponent("Desktop"),
+            home.appendingPathComponent("Downloads"),
+        ]
+    }()
+
+    func scanRdpFiles(maxDepth: Int = 2) -> [RemoteDevice] {
+        var found: [RemoteDevice] = []
+        var seenHosts = Set<String>()
+
+        for root in scanRoots where FileManager.default.fileExists(atPath: root.path) {
+            let urls = rdpUrls(under: root, maxDepth: maxDepth)
+            for url in urls {
+                guard let dev = RdpParser.parseRdpFile(at: url) else { continue }
+                let key = "\(dev.host):\(dev.port)"
+                if seenHosts.contains(key) { continue }
+                seenHosts.insert(key)
+                found.append(dev)
+            }
+        }
+        return found.sorted { $0.displayName < $1.displayName }
+    }
+
+    /// Windows App（原 Microsoft Remote Desktop）已保存的电脑。
+    /// 数据在 App Sandbox 容器的 Core Data 库 ZBOOKMARKENTITY 表，
+    /// ZHOSTNAME 可能形如 "host" 或 "host:port"。只读打开，不碰 WAL。
+    func scanWindowsApp() -> [RemoteDevice] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [
+            "Library/Containers/com.microsoft.rdc.macos/Data/Library/Application Support/com.microsoft.rdc.macos/com.microsoft.rdc.application-data.sqlite",
+            "Library/Group Containers/UBF8T346G9.com.microsoft.rdc/Library/Application Support/com.microsoft.rdc.application-data.sqlite",
+        ]
+        guard let dbPath = candidates
+            .map({ home.appendingPathComponent($0).path })
+            .first(where: { FileManager.default.fileExists(atPath: $0) }) else { return [] }
+
+        var db: OpaquePointer?
+        // 普通只读 open：Windows App 的 WAL 锁不阻塞只读打开（实测）；
+        // ⚠️ 不能用 immutable=1 —— 它跳过 WAL 恢复，新写入（还在 -wal 里未 checkpoint）的连接会读不到（实测 0 行）。
+        // 后台线程 + busy_timeout 兜底；TCC 授权弹窗可能让 open 等待，但不卡主线程。
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            sqlite3_close_v2(db)
+            return []
+        }
+        defer { sqlite3_close_v2(db) }
+        sqlite3_busy_timeout(db, 500)
+
+        let sql = """
+        SELECT b.ZFRIENDLYNAME, b.ZHOSTNAME, c.ZUSERNAME
+        FROM ZBOOKMARKENTITY b
+        LEFT JOIN ZCREDENTIALENTITY c ON b.ZCREDENTIAL = c.Z_PK
+        ORDER BY b.Z_PK;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_finalize(stmt)
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var found: [RemoteDevice] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let friendly = Self.textCol(stmt, 0)
+            guard let hostField = Self.textCol(stmt, 1), !hostField.isEmpty else { continue }
+            let user = Self.textCol(stmt, 2)
+            let (host, port) = Self.splitHostPort(hostField)
+            guard !host.isEmpty else { continue }
+            found.append(RemoteDevice(
+                name: friendly ?? host,
+                host: host,
+                port: port,
+                username: (user?.isEmpty == false) ? user : nil,
+                source: .windowsApp
+            ))
+        }
+        return found
+    }
+
+    /// "host" / "host:port" / "[ipv6]:port" → (host, port)，默认 3389。
+    static func splitHostPort(_ s: String) -> (String, Int) {
+        let trimmed = s.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("[") {
+            // [::1]:3390 或 [::1]
+            if let close = trimmed.firstIndex(of: "]") {
+                let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+                let rest = trimmed[trimmed.index(after: close)...]
+                if rest.hasPrefix(":"), let p = Int(rest.dropFirst()), (1...65535).contains(p) {
+                    return (host, p)
+                }
+                return (host, 3389)
+            }
+        }
+        if let colon = trimmed.lastIndex(of: ":") {
+            let hostPart = String(trimmed[..<colon])
+            let portPart = String(trimmed[trimmed.index(after: colon)...])
+            if !hostPart.isEmpty, !portPart.isEmpty,
+               portPart.allSatisfy(\.isNumber), let p = Int(portPart), (1...65535).contains(p) {
+                return (hostPart, p)
+            }
+        }
+        return (trimmed, 3389)
+    }
+
+    private static func textCol(_ stmt: OpaquePointer?, _ idx: Int32) -> String? {
+        guard let c = sqlite3_column_text(stmt, idx) else { return nil }
+        return String(cString: c)
+    }
+
+    func scanAll() -> [RemoteDevice] {
+        var all = scanWindowsApp()
+        var seen = Set(all.map { "\($0.host):\($0.port)" })
+        for d in scanRdpFiles() where !seen.contains("\(d.host):\(d.port)") {
+            seen.insert("\(d.host):\(d.port)")
+            all.append(d)
+        }
+        return all.sorted { $0.displayName < $1.displayName }
+    }
+
+    // MARK: helpers
+
+    private func rdpUrls(under dir: URL, maxDepth: Int) -> [URL] {
+        var out: [URL] = []
+        let fm = FileManager.default
+        var stack: [(URL, Int)] = [(dir, 0)]
+        while let (d, depth) = stack.popLast() {
+            guard depth < maxDepth else { continue }
+            guard let en = fm.enumerator(at: d, includingPropertiesForKeys: [.isRegularFileKey],
+                                         options: [.skipsHiddenFiles]) else { continue }
+            for case let url as URL in en {
+                if url.pathExtension.lowercased() == "rdp" { out.append(url) }
+            }
+        }
+        return out
+    }
+}

@@ -1,0 +1,218 @@
+// App/AppState.swift — GUI 状态层：串联 Scanner / ProxyManager / ClashDetector。
+import Foundation
+import AppKit
+import Combine
+
+final class AppState: ObservableObject {
+    @Published var devices: [RemoteDevice] = []
+    @Published var clash: ClashInfo = ClashInfo()
+    @Published var logs: [String] = []
+    @Published var statusTick = 0          // 周期自增，驱动 UI 刷新转发器统计
+    @Published var hijackEnabled = false {  // pf 端口劫持模式
+        didSet { UserDefaults.standard.set(hijackEnabled, forKey: "hijackEnabled") }
+    }
+
+    let manager = ProxyManager()
+    let scanner = ConnectionScanner()
+    private var timer: Timer?
+
+    init() {
+        manager.onLog = { [weak self] m in self?.log(m) }
+        hijackEnabled = UserDefaults.standard.bool(forKey: "hijackEnabled")
+        // 退出时清理转发器（commands 闭包不能引用 @StateObject，见 ProxyBridgeApp 注释）
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.stop()
+            // 桥已停，残留 rdr 会把设备流量导进不存在的端口 → 必须清
+            if PfController.isAnchorInstalled() { _ = PfController.clearRules() }
+        }
+    }
+
+    func start() {
+        guard timer == nil else { return }
+        refresh { _ in
+            self.restoreProxyState()
+            // 上次异常退出（崩溃/强杀）可能留下指向死桥的 rdr → 启动时静默检测并清理。
+            // （pf 规则重下发已挪进 restoreProxyState：恢复设备后统一补一次，避免与 devices 更新竞态。）
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self, PfController.isAnchorInstalled() else { return }
+                if let nat = PfController.currentRules(), nat.contains("rdr") {
+                    self.log("⚠️ 检测到残留 pf 规则（上次未正常清理），正在清除…")
+                    if case .failure(let e) = PfController.clearRules() {
+                        self.log("⚠️ 清理残留 pf 规则失败: \(e.localizedDescription)")
+                    }
+                }
+            }
+        }
+        // 调试：PB_TEST_ON=设备名 自动打开该设备代理（验证 UI 打开态渲染）
+        if let target = ProcessInfo.processInfo.environment["PB_TEST_ON"] {
+            refresh { devices in
+                if let d = devices.first(where: { $0.name == target }) {
+                    self.toggle(d, on: true)
+                }
+            }
+        }
+        let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func stop() {
+        timer?.invalidate(); timer = nil
+        manager.stopAll()
+    }
+
+    /// 周期：刷新 Clash 状态 + UI tick；Clash 掉线时提示（仅状态变化时提示一次）。
+    private var lastClashStatus: ClashInfo.Status = .notRunning
+    private func tick() {
+        let c = manager.refreshClash()
+        if c.status != lastClashStatus {
+            if c.status == .notRunning || c.status == .configFound {
+                log("⚠️ Clash 状态变化: \(c.status.rawValue)")
+            }
+            lastClashStatus = c.status
+        }
+        clash = c
+        statusTick += 1
+    }
+
+    /// 重新扫描连接列表，保留已有设备的代理状态。
+    /// 扫描在后台线程（sqlite/文件 IO 可能阻塞，主线程阻塞会让 SwiftUI 窗口卡在 0×0——实测）。
+    func refresh(completion: (([RemoteDevice]) -> Void)? = nil) {
+        clash = manager.refreshClash()
+        lastClashStatus = clash.status
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let discovered = self.scanner.scanAll()
+            DispatchQueue.main.async {
+                var old: [String: RemoteDevice] = [:]
+                for d in self.devices { old["\(d.host):\(d.port)"] = d }
+                self.devices = discovered.map { d in
+                    var m = d
+                    if let o = old["\(d.host):\(d.port)"] {
+                        m.id = o.id
+                        m.proxyEnabled = o.proxyEnabled
+                        m.proxyPort = o.proxyPort
+                    }
+                    return m
+                }
+                NSLog("PB-DEBUG refresh: %d devices: %@", self.devices.count,
+                      self.devices.map { "\($0.name)@http://\($0.host):\($0.port) en=\($0.proxyEnabled) p=\($0.proxyPort.map(String.init) ?? "-")" }.joined(separator: " | "))
+                completion?(self.devices)
+            }
+        }
+    }
+
+    /// 手动添加设备。
+    func addManual(name: String, host: String, port: Int) {
+        var d = RemoteDevice(name: name, host: host, port: port, username: nil, source: .manual)
+        d.proxyEnabled = false
+        devices.append(d)
+        devices.sort { $0.displayName < $1.displayName }
+        log("已添加: \(d.displayName)")
+    }
+
+    /// 开关某设备的代理。
+    func toggle(_ device: RemoteDevice, on: Bool) {
+        guard let idx = devices.firstIndex(where: { $0.id == device.id }) else { return }
+        if on {
+            do {
+                let port = try manager.enable(&devices[idx])
+                persistProxyState()
+                log("✅ \(device.name) → 127.0.0.1:\(port) 已就绪")
+            } catch {
+                log("❌ \(device.name): \(error.localizedDescription)")
+            }
+        } else {
+            manager.disable(&devices[idx])
+            persistProxyState()
+        }
+        if hijackEnabled { reapplyHijackRules() }
+    }
+
+    /// 代理开关持久化：host:port → localPort，重启后自动恢复桥。
+    private func persistProxyState() {
+        var map: [String: Int] = [:]
+        for d in devices where d.proxyEnabled { map["\(d.host):\(d.port)"] = d.proxyPort ?? 0 }
+        UserDefaults.standard.set(map, forKey: "proxyEnabledMap")
+    }
+
+    private func restoreProxyState() {
+        guard let map = UserDefaults.standard.dictionary(forKey: "proxyEnabledMap") as? [String: Int] else { return }
+        var restored = false
+        for d in devices where d.proxyEnabled == false {
+            if let lp = map["\(d.host):\(d.port)"], lp > 0 {
+                guard let idx = devices.firstIndex(where: { $0.id == d.id }) else { continue }
+                do {
+                    let port = try manager.enable(&devices[idx], preferredLocalPort: lp)
+                    log("🔄 \(devices[idx].name) → 127.0.0.1:\(port) 已恢复")
+                    restored = true
+                } catch {
+                    log("⚠️ \(devices[idx].name) 恢复失败: \(error.localizedDescription)")
+                }
+            }
+        }
+        // 劫持持久化为开：恢复完设备后补下发一次 pf 规则（不弹框，anchor 已在）。
+        // 之前 pf 规则清理已挪到 willTerminate/外部残留检测，这里只在下发前清一次旧的。
+        if restored && hijackEnabled && PfController.isAnchorInstalled() {
+            reapplyHijackRules()
+        }
+    }
+
+    // MARK: - pf 劫持模式
+
+    /// 打开/关闭端口劫持（会弹系统管理员密码框）。
+    func toggleHijack(on: Bool) {
+        if on {
+            guard PfController.ensureAnchorInstalled() else {
+                log("⚠️ pf anchor 安装失败或已取消")
+                return
+            }
+            reapplyHijackRules()
+            hijackEnabled = true
+            log("🔌 端口劫持已开启：发往设备地址的流量自动进桥")
+        } else {
+            let r = PfController.clearRules()
+            if case .failure(let e) = r { log("⚠️ 清除 pf 规则失败: \(e.localizedDescription)"); return }
+            hijackEnabled = false
+            log("🔌 端口劫持已关闭")
+        }
+    }
+
+    /// 按当前"已开代理"的设备重算 anchor 规则。
+    private func reapplyHijackRules() {
+        let rules = devices.compactMap { d -> PfRule? in
+            guard d.proxyEnabled, let lp = d.proxyPort else { return nil }
+            return PfRule(target: d.host, port: d.port, localPort: lp)
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if case .failure(let e) = PfController.apply(rules: rules) {
+                self?.log("⚠️ pf 规则下发失败: \(e.localizedDescription)")
+            }
+        }
+    }
+
+    func remove(_ device: RemoteDevice) {
+        if device.proxyEnabled {
+            if let idx = devices.firstIndex(where: { $0.id == device.id }) {
+                manager.disable(&devices[idx])
+            }
+        }
+        devices.removeAll { $0.id == device.id }
+    }
+
+    func log(_ m: String) {
+        DispatchQueue.main.async {
+            let line = "[\(Self.timeFmt.string(from: Date()))] \(m)"
+            self.logs.append(line)
+            if self.logs.count > 200 { self.logs.removeFirst(self.logs.count - 200) }
+        }
+    }
+
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
+    }()
+}

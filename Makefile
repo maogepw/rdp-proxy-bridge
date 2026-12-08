@@ -1,0 +1,40 @@
+# RDP Proxy Bridge — 构建（无 SPM，swiftc 直接编译）
+SDK  := $(shell xcrun --sdk macosx --show-sdk-path)
+TARGET := arm64-apple-macosx26.0
+SRC  := Sources
+BIN  := build
+SWIFTC ?= swiftc
+
+# CLI：含 main.swift（顶层入口），不加 -parse-as-library
+CLI_SRCS := $(shell find $(SRC) -name '*.swift' ! -path '*/App/*')
+# GUI：排除 main.swift，加 -parse-as-library（App/ 提供 @main）
+GUI_SRCS := $(shell find $(SRC) -name '*.swift' ! -name 'main.swift')
+
+.PHONY: all cli selftest app clean
+all: cli
+
+cli:
+	@mkdir -p $(BIN)
+	$(SWIFTC) -target $(TARGET) -sdk $(SDK) -O \
+		-framework Foundation \
+		$(CLI_SRCS) -o $(BIN)/proxybridge
+	@echo "built: $(BIN)/proxybridge"
+
+# 仅自检（快速回归）
+selftest: cli
+	./$(BIN)/proxybridge selftest
+
+# .app bundle（App/ 提供 @main，排除 main.swift）
+app:
+	@test -n "$$(find $(SRC)/App -name '*.swift' 2>/dev/null)" || (echo "App/ 为空：无 GUI"; exit 1)
+	@mkdir -p $(BIN)/ProxyBridge.app/Contents/MacOS
+	@mkdir -p $(BIN)/ProxyBridge.app/Contents/Resources
+	$(SWIFTC) -parse-as-library -target $(TARGET) -sdk $(SDK) -O \
+		-framework SwiftUI -framework AppKit -framework Foundation -framework ServiceManagement \
+		$(GUI_SRCS) -o $(BIN)/ProxyBridge.app/Contents/MacOS/ProxyBridge
+	cp Info.plist $(BIN)/ProxyBridge.app/Contents/Info.plist
+	@test -f Resources/AppIcon.icns && cp Resources/AppIcon.icns $(BIN)/ProxyBridge.app/Contents/Resources/AppIcon.icns || true
+	@echo "built: $(BIN)/ProxyBridge.app"
+
+clean:
+	rm -rf $(BIN)

@@ -1,0 +1,161 @@
+# RDP Proxy Bridge 技术文档
+
+> 对应代码库：`maogepw/rdp-proxy-bridge`。构建方式 `make app`（swiftc + Makefile，不依赖 Xcode.app / SPM）。
+
+## 1. 总体架构
+
+```
+┌─────────────┐   ①直连被劫持        ┌──────────────────────┐
+│ Windows App │ ─── pf route-to ──▶  │ 桥监听器             │
+│ (RDP 客户端)│   ②手动指向          │ 127.0.0.1:19000-19999│
+└─────────────┘ ─── 127.0.0.1:1900x ▶└──────────┬───────────┘
+                                               │ ③ SOCKS5 CONNECT (无认证)
+                                               ▼
+                                     ┌──────────────────┐
+                                     │ Clash/mihomo     │
+                                     │ 127.0.0.1:7890   │
+                                     └────────┬─────────┘
+                                              │ ④ 节点或 DIRECT
+                                              ▼
+                                     目标 RDP 服务器 :3389
+                                     （DIRECT 回程若被 pf 再次劫持 → 防回环，见 §4）
+```
+
+核心组件（Swift，无第三方依赖，仅 Foundation / SwiftUI / AppKit / SQLite3 / Darwin）：
+
+| 组件 | 文件 | 职责 |
+|---|---|---|
+| Forwarder | `Sources/Services/Forwarder.swift` | 每设备一个监听器；每连接两个阻塞管道线程；防回环判定 |
+| ProxyManager | `Sources/Services/ProxyManager.swift` | 设备开关生命周期、端口分配（`enable(_:preferredLocalPort:)`） |
+| Socks5Client | `Sources/Utilities/Socks5Client.swift` | 纯 POSIX SOCKS5 客户端（IPv4/IPv6/域名三种 ATYP） |
+| ClashDetector | `Sources/Services/ClashDetector.swift` | 从 mihomo/clash 配置解析 SOCKS/mixed 端口 + 探测回退 |
+| ConnectionScanner | `Sources/Services/ConnectionScanner.swift` | 读 Windows App Core Data sqlite；目录模式读 `.rdp` 文件 |
+| PfController | `Sources/Services/PfController.swift` | pf anchor 安装、规则下发/清空、管理员提权 |
+| RdpExporter | `Sources/Utilities/RdpExporter.swift` | 生成指向本地桥的 `.rdp` 文件 |
+| AppState | `Sources/App/AppState.swift` | GUI 状态机、状态持久化、启动恢复 |
+| 菜单栏/单实例 | `Sources/App/ProxyBridgeApp.swift` | NSStatusItem、窗口复用、SMAppService |
+
+## 2. 数据通路（一条 RDP 连接的完整旅程）
+
+1. Windows App 发起 TCP 到 `目标IP:3389`。
+2. pf（见 §3）把它送进 `127.0.0.1:1900x` 的桥监听器；或用户手动把设备地址写成 `127.0.0.1:1900x`（此时无 pf 参与）。
+3. `Forwarder.acceptLoop` 接受连接，判断来源（见 §4 防回环），发起 SOCKS5：
+   `Socks5Client.connect(targetHost:targetPort:proxyHost:proxyPort:)` —— 版本 5、无认证 CONNECT；域名走 ATYP=0x03（域名长度是请求第 5 字节）。
+4. Clash 按自身规则把连接送到节点或 DIRECT。
+5. 双向 `read/write` 裸拷贝，无 TLS 解析——对 RDP 完全透明。
+
+## 3. pf 端口劫持（macOS 特有约束下的方案）
+
+macOS 的 pf 是 Apple 维护的老分支：**没有** `tag`/`divert-to`/状态扩展，`rdr` 只评估入站方向，本机主动发起的出站流量不会命中 `rdr`。最终规则对（每条劫持设备一对）：
+
+```
+rdr on lo0 inet proto tcp from any to <目标IP> port <目标端口> -> 127.0.0.1 port <本地桥端口>
+pass out route-to (lo0 <本机出口IP>) inet proto tcp from any port != 17890 to <目标IP> port <目标端口> keep state
+```
+
+- `pass out route-to (lo0 <本机IP>)`：把本机发往目标的包强行改道 lo0，使其作为"入站"命中 `rdr`。
+- `port != 17890`：给防回环端口开洞（见 §4）。macOS pf 的端口取反只支持 `port != 单值`，区间取反是语法错误。
+- 规则必须放进 `/etc/pf.conf` 里本工具自己的 anchor，且**两个 anchor 都要有**：
+  - `rdr-anchor "rdp-proxy-bridge"`（放在 com.apple 的 rdr-anchor 之后）
+  - `anchor "rdp-proxy-bridge"`（filter 用，放在 com.apple filter anchor 之后——缺它 pass 规则 Evaluations 恒为 0）
+- 规则段顺序必须 options → normalization → queueing → translation → filtering，直接 EOF 追加会报错。
+- 管理员执行：运行时 `osascript with administrator privileges`；测试环境支持 `PB_ADMIN_PASS` 环境变量走 `sudo -S`。
+
+### 3.1 陈旧状态清理（重要教训）
+
+pf 的 keep-state 会缓存旧映射：改端口/改规则后，**旧状态会吞掉新 SYN**（表现为连接挂起或进了已死的旧桥）。`apply()` 在加载新规则前对每个目标执行 `pfctl -k <目标IP>`；`clearRules()` 从 `-s nat` 提取目标逐个 `-k` 再 `-F rules`。
+
+## 4. 防回环设计
+
+问题：Clash 的 DIRECT 出站与桥在同一台机器、同一用户。pf 劫持生效后，Clash 发往 `目标IP:3389` 的包会再次被 route-to 进桥 → 桥再交给 Clash → 无限循环。
+
+方案（`Forwarder.loopBreakPort = 17890`）：
+
+- 桥接受连接后看对端地址：
+  - 对端 = `127.0.0.1`（用户手动指向桥）→ 正常 SOCKS 交给 Clash。
+  - 对端 ≠ `127.0.0.1`（pf 劫持进来的）→ 计数：第 1 条 = 真客户端，走 SOCKS；第 2+ 条 = Clash DIRECT 的回弹，改为 `directConnect`，**源端口固定 17890 + SO_REUSEPORT**——pf 规则 `port != 17890` 正好放行，直达服务器。
+- 计数用进入 accept 循环时的 `redirectedActive` 标志；Swift 里 `defer` 写在 if 块内会立即执行（编译器警告即 bug），必须用标志位 + 函数级 defer。
+
+## 5. Windows App 设备读取
+
+数据源（非 group container）：
+
+```
+~/Library/Containers/com.microsoft.rdc.macos/Data/Library/Application Support/com.microsoft.rdc.macos/com.microsoft.rdc.application-data.sqlite
+```
+
+SQL：
+
+```sql
+SELECT b.ZFRIENDLYNAME, b.ZHOSTNAME, c.ZUSERNAME
+FROM ZBOOKMARKENTITY b
+LEFT JOIN ZCREDENTIALENTITY c ON b.ZCREDENTIAL = c.Z_PK
+```
+
+要点：
+
+- `ZHOSTNAME` 可能内嵌 `:端口`（如 `fn139.lhd.xyz:33892`），需 splitHostPort（兼容 IPv6 字面量），缺省 3389。
+- **必须普通 `SQLITE_OPEN_READONLY` 打开**：Windows App 用 WAL 模式，新数据在 `-wal` 里；用 `immutable=1` URI 会跳过 WAL 恢复，读到过期主库（本项目真实踩坑：读出来 0 台设备）。
+- 该路径在 Windows App 的 sandbox 容器内，首次访问可能触发 TCC 弹窗阻塞——扫描放后台线程（`DispatchQueue.global(qos:.userInitiated)`），完成回主线程刷新。
+
+## 6. GUI（SwiftUI，swiftc 无 Xcode 构建的坑）
+
+macOS 26 beta SDK + 纯 swiftc 构建 SwiftUI 的实测 bug（每个都会让窗口 bounds 变 0×0）：
+
+- Scene 上加 `.defaultSize()`
+- `.commands { CommandGroup(replacing: .appTermination) }`
+- commands 闭包引用 `@StateObject`
+
+对策：窗口尺寸用 ContentView `.frame(minWidth:minHeight:)`；退出清理用 `NSApplication.willTerminateNotification`。
+
+其他要点：
+
+- 列表行不要用 `.id(状态计数器)`——swiftc SwiftUI 的行复用会错乱（所有行显示同一设备）。
+- 数字插值进 `Text` 会带千分位，用 `Text(verbatim:)`。
+- 单实例：`applicationDidFinishLaunching` 里按 bundleID 查 `NSWorkspace.shared.runningApplications`，有别的实例就 activate 它并退出自己。
+- 关窗不退出：`windowShouldClose` 返回 false + `orderOut`，同时 `setActivationPolicy(.accessory)` 摘 Dock 图标；`showMainWindow` 恢复 `.regular` 并**复用已有窗口**（swiftc SwiftUI 的 WindowGroup 在 reopen 时会重建窗口导致双窗口——必须复用 + 多余的直接 close 去重）。
+- 开机自启：`SMAppService.mainApp.register()`（登录项机制，`launchctl print` 查不到属正常）。
+
+## 7. 状态持久化与启动恢复
+
+UserDefaults 键：
+
+- `hijackEnabled`（Bool）
+- `proxyEnabledMap`（`["ip:port" : 本地桥端口]`）
+
+启动流程：`restoreProxyState()` 按映射逐个 `manager.enable(device, preferredLocalPort: 原端口)`（端口被占则重分配），全部恢复且劫持开启且 anchor 已装 → `reapplyHijackRules()` 重下发 pf。`willTerminate` → 停所有桥 + `clearRules()`。
+
+## 8. CLI 工具
+
+`Sources/main.swift`（与 GUI 共用全部 Services 层）：
+
+```
+proxybridge detect                     # 探测 Clash SOCKS 端口
+proxybridge list [--dir D | --windows-app]
+proxybridge selftest                   # 内置回环自检（SOCKS 服务端模拟）
+proxybridge proxy HOST:PORT --socks P --local L
+proxybridge pfapply HOST:PORT LOCALPORT [...]   # sudo
+proxybridge pfclear                               # sudo
+proxybridge export-rdp HOST:PORT NAME
+```
+
+## 9. 构建
+
+`Makefile` 两个目标：
+
+- `cli`：`Sources/**`（除 `App/`）→ `build/proxybridge`
+- `app`：`Sources/**`（除 `main.swift`）+ `-parse-as-library` + `Info.plist` + `Resources/AppIcon.icns` → `build/ProxyBridge.app`
+
+不用 SPM 的原因：本机 SPM 的 BuildServerProtocol.framework 有 dyld 缺失符号（swiftc 6.3.3 / SDK MacOSX26.5 组合）。
+
+## 10. 排障速查
+
+| 症状 | 原因 | 处置 |
+|---|---|---|
+| 开关打开但连不上，桥日志无流量 | pf 陈旧状态吞 SYN | `pfctl -k <目标IP>`（apply 已内置） |
+| pass 规则 Evaluations=0 | pf.conf 缺 filter anchor | 补 `anchor "rdp-proxy-bridge"` |
+| TCP 通、RDP 握手 ~100ms 被 FIN | 服务器拒绝（常见：Clash 出口 IP 不在白名单） | 查服务器防火墙/安全组 vs Clash 出口 IP |
+| 设备列表 0 台 | sqlite 用 immutable 打开跳过了 WAL | 普通 READONLY 打开 |
+| 双窗口/双实例 | swiftc SwiftUI WindowGroup 重建 + 重复启动 | 已修：窗口复用去重 + bundleID 单实例 |
+| 窗口 0×0 | `.defaultSize()`/`.commands` 触发 SDK bug | 见 §6 |
+| 图标没变新 | Launch Services 缓存 | `lsregister -f` 或重登 |

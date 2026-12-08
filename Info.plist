@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>ProxyBridge</string>
+	<key>CFBundleDisplayName</key>
+	<string>RDP Proxy Bridge</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.yg.rdp-proxy-bridge</string>
+	<key>CFBundleExecutable</key>
+	<string>ProxyBridge</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<!-- 禁用窗口状态恢复：swiftc 无 Xcode 构建下 NSPersistentUI 恢复会把窗口还原成 0×0 并卡死主线程（实测 sample 栈） -->
+	<key>NSQuitAlwaysKeepsWindows</key>
+	<false/>
+</dict>
+</plist>
