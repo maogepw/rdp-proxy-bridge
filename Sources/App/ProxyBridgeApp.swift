@@ -58,8 +58,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         helper.state = PfController.isHelperReachable() ? .on : .off
         menu.addItem(helper)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 RDP Proxy Bridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        menu.items.forEach { $0.target = self }
+        let quit = NSMenuItem(title: "退出 RDP Proxy Bridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp  // terminate: 在 NSApp 上，不能指 self（否则 validate 失败灰掉）
+        menu.addItem(quit)
+        menu.items.filter { $0.action != #selector(NSApplication.terminate(_:)) }.forEach { $0.target = self }
         item.menu = menu
         statusItem = item
     }

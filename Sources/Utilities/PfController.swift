@@ -122,11 +122,13 @@ final class PfController {
         \t<key>RunAtLoad</key><true/>
         \t<key>KeepAlive</key><true/>
         \t<key>ProcessType</key><string>Background</string>
+        \t<key>StandardOutPath</key><string>/Library/Logs/RDPProxyBridge/helper.log</string>
+        \t<key>StandardErrorPath</key><string>/Library/Logs/RDPProxyBridge/helper.log</string>
         </dict>
         </plist>
         """
         let cmd = """
-        mkdir -p /Library/PrivilegedHelperTools '/Library/Application Support/RDPProxyBridge' && \
+        mkdir -p /Library/PrivilegedHelperTools '/Library/Application Support/RDPProxyBridge' /Library/Logs/RDPProxyBridge && \
         cp \(shQuote(bundleHelper)) \(helperBin) && chmod 755 \(helperBin) && \
         cat > \(helperPlist) <<'PLISTEOF'
         \(plistXML)
