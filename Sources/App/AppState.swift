@@ -26,6 +26,7 @@ final class AppState: ObservableObject {
     let manager = ProxyManager()
     let scanner = ConnectionScanner()
     private var timer: Timer?
+    private var portRestartWork: DispatchWorkItem?
 
     init() {
         manager.onLog = { [weak self] m in self?.log(m) }
@@ -55,6 +56,28 @@ final class AppState: ObservableObject {
             manager.customProxyKind = kind
             manager.customProxyHost = "127.0.0.1"
             manager.customProxyPort = Int(proxyPortText.trimmingCharacters(in: .whitespaces))
+        }
+        refreshClashStatus()
+    }
+
+    /// 手动模式下，状态栏要反映用户自设的代理端口而不是 ClashDetector 的自动探测结果
+    /// （mihomo-party 等自定义端口不在 detector 的配置路径/常见端口列表里，自动探测永远"未检测到"）。
+    func refreshClashStatus() {
+        if !proxyModeAuto, let p = manager.customProxyPort, p > 0 {
+            let reachable = NetworkProbe.tcpReachable(port: p)
+            var info = ClashInfo()
+            if proxyKindHTTP {
+                info.httpPort = p
+            } else {
+                info.socksPort = p
+            }
+            info.configPath = "手动设置"
+            info.status = reachable ? .connected : .configFound
+            clash = info
+            lastClashStatus = info.status
+        } else {
+            clash = manager.refreshClash()
+            lastClashStatus = clash.status
         }
     }
 
@@ -98,15 +121,25 @@ final class AppState: ObservableObject {
     /// 周期：刷新 Clash 状态 + UI tick；Clash 掉线时提示（仅状态变化时提示一次）。
     private var lastClashStatus: ClashInfo.Status = .notRunning
     private func tick() {
-        let c = manager.refreshClash()
-        if c.status != lastClashStatus {
-            if c.status == .notRunning || c.status == .configFound {
-                log("⚠️ Clash 状态变化: \(c.status.rawValue)")
+        refreshClashStatus()
+        if clash.status != lastClashStatus {
+            if clash.status == .notRunning || clash.status == .configFound {
+                log("⚠️ 代理状态变化: \(clash.status.rawValue)")
             }
-            lastClashStatus = c.status
+            lastClashStatus = clash.status
         }
-        clash = c
         statusTick += 1
+    }
+
+    /// 端口输入 debounce：停顿 0.8s 后重启所有桥，使新端口生效。
+    func schedulePortRestart() {
+        portRestartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.proxyModeAuto else { return }
+            self.restartAllBridges()
+        }
+        portRestartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
     }
 
     /// 重新扫描连接列表，保留已有设备的代理状态。

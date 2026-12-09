@@ -31,7 +31,11 @@ struct ContentView: View {
                 Text(clashStatusText)
                     .font(.callout)
                 if let p = state.clash.socksPort ?? state.clash.mixedPort {
-                    Text(verbatim: "SOCKS :\(p)")
+                    Text(verbatim: "\(state.proxyModeAuto ? "自动" : "手动") \(state.proxyModeAuto ? "SOCKS" : (state.proxyKindHTTP ? "HTTP" : "SOCKS")) :\(p)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                } else if !state.proxyModeAuto, let p = Int(state.proxyPortText) {
+                    Text(verbatim: "手动 \(state.proxyKindHTTP ? "HTTP" : "SOCKS") :\(p)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
@@ -79,13 +83,19 @@ struct ContentView: View {
                     TextField("端口", text: Binding(
                         get: { state.proxyPortText },
                         set: { newValue in
+                            // 只允许数字，最多 5 位
+                            let digits = newValue.filter { $0.isNumber }
+                            guard digits.count <= 5, digits == newValue else { return }
                             state.proxyPortText = newValue
-                            state.applyProxySettings()
+                            state.applyProxySettings()   // 状态栏实时反馈
                         }
                     ))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 70)
                     .font(.caption.monospaced())
+                    // 端口改完停顿 0.8s 自动重启运行中的桥，让它们改用新端口
+                    // （逐字输入就重启会反复断连，故 debounce；不必按回车）
+                    .onChange(of: state.proxyPortText) { state.schedulePortRestart() }
                 }
                 Spacer()
             }
