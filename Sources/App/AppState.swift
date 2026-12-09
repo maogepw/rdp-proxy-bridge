@@ -229,6 +229,7 @@ final class AppState: ObservableObject {
         _ = restored
         NSLog("PB-DEBUG restoreProxyState: restored=%d hijack=%d anchor=%d map=%d", restored ? 1 : 0, hijackEnabled ? 1 : 0, PfController.isAnchorInstalled() ? 1 : 0, map.count)
         if hijackEnabled && PfController.isAnchorInstalled() {
+            PfController.ensureHelperCurrent()   // app 升级后系统 helper 可能过旧（缺 pf 自愈），静默重装
             reapplyHijackRules()
         }
     }
@@ -249,6 +250,7 @@ final class AppState: ObservableObject {
                 }
                 log("✅ 助手服务已安装 — 以后不再询问密码")
             }
+            PfController.ensureHelperCurrent()   // 升级后旧 helper 缺 pf 自愈，版本过旧时重装
             guard PfController.isAnchorInstalled() || PfController.ensureAnchorInstalled() else {
                 log("⚠️ pf anchor 安装失败或已取消")
                 Self.alert("pf anchor 未安装", "写入 /etc/pf.conf 锚点需要管理员权限。若取消了密码授权，可再次打开开关重试。")

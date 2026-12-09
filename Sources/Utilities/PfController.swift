@@ -99,6 +99,24 @@ final class PfController {
         return false
     }
 
+    /// 助手版本（ping 返回 version；不可达返回 nil）
+    static func helperVersion() -> Int? {
+        if case .success(let r) = helperCall(["cmd": "ping"], timeoutSec: 2) {
+            return r["version"] as? Int
+        }
+        return nil
+    }
+
+    /// 期望的助手版本（与 Helper kVersion 同步）
+    static let expectedHelperVersion = 2
+
+    /// 助手版本过旧时重装（升级 app 后系统 helper 不会自动更新——实测坑：旧 helper 缺 pf 自愈）
+    static func ensureHelperCurrent() {
+        guard let v = helperVersion(), v < expectedHelperVersion else { return }
+        NSLog("PB-DEBUG ensureHelperCurrent: helper v\(v) < \(expectedHelperVersion)，重装")
+        _ = installHelper()
+    }
+
     /// 安装助手服务：一次管理员认证完成 拷贝二进制+plist、anchor 补装、launchd 启动。
     /// 正式运行弹一次系统密码框；PB_ADMIN_PASS 环境（测试）走 sudo -S。
     static func installHelper() -> Bool {

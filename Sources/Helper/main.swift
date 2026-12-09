@@ -21,7 +21,7 @@ let kAnchor = "rdp-proxy-bridge"
 let kSockPath = "/var/run/rdp-proxy-bridge.sock"
 let kRulesFile = "/Library/Application Support/RDPProxyBridge/rules.json"
 let kLoopBreakPort = 17890   // 必须与 Forwarder.loopBreakPort 一致
-let kVersion = 1
+let kVersion = 2
 
 // MARK: - 基础工具
 
