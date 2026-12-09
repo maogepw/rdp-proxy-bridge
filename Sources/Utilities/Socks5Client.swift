@@ -15,6 +15,8 @@ struct Socks5Error: Error, CustomStringConvertible {
 }
 
 enum Socks5Client {
+    /// 握手读超时：代理 TCP 可达但上游 dial 挂起时快速失败（触发桥直连回退），不再永久阻塞。
+    static let handshakeTimeout: TimeInterval = 10
     /// 通过 SOCKS5 代理连接到目标，返回已握手的 socket fd（调用方负责关闭）。
     static func connect(targetHost: String,
                        targetPort: Int,
@@ -24,6 +26,10 @@ enum Socks5Client {
         let fd = try openTCP(host: proxyHost, port: proxyPort, timeout: timeout)
         do {
             try handshake(fd: fd, host: targetHost, port: targetPort)
+            // 握手完成 → 清除收发超时（转发阶段 RDP 空闲可远超 10s，由 Forwarder 管理生命周期）
+            var zero = timeval(tv_sec: 0, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero, socklen_t(MemoryLayout<timeval>.size))
             return fd
         } catch {
             close(fd)
@@ -66,6 +72,10 @@ enum Socks5Client {
         }
 
         _ = fcntl(fd, F_SETFL, flags) // 恢复阻塞
+        // 握手阶段收发超时（数据转发阶段由 Forwarder 管理）
+        var tv = timeval(tv_sec: Int(handshakeTimeout), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         return fd
     }
 
@@ -125,9 +135,21 @@ enum Socks5Client {
         var out = [UInt8](repeating: 0, count: count)
         var off = 0
         while off < count {
+            // 握手响应必须有超时：代理可达但上游 dial 挂起（如服务器防火墙 DROP 出口 IP）时，
+            // 无超时 recv 会永久阻塞，桥连接挂死且不触发直连回退（实测 Clash→43.154:33890 DROP）。
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pr = poll(&pfd, 1, Int32(handshakeTimeout * 1000))
+            if pr == 0 { throw Socks5Error.io("handshake read timeout after \(Int(handshakeTimeout))s") }
+            if pr < 0 {
+                if errno == EINTR { continue }
+                throw Socks5Error.io("poll: \(String(cString: strerror(errno)))")
+            }
             let n = recv(fd, &out[off], count - off, 0)
             if n == 0 { throw Socks5Error.io("connection closed while reading") }
-            if n < 0 { throw Socks5Error.io("recv: \(String(cString: strerror(errno)))") }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw Socks5Error.io("recv: \(String(cString: strerror(errno)))")
+            }
             off += n
         }
         return out

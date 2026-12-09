@@ -13,6 +13,10 @@ enum HttpClient {
                         proxyHost: String = "127.0.0.1", proxyPort: Int,
                         timeout: Int = 10) throws -> Int32 {
         let fd = try Socks5Client.openTCP(host: proxyHost, port: proxyPort, timeout: TimeInterval(timeout))
+        // CONNECT 响应读必须有超时：代理可达但上游 dial 挂起（服务器防火墙 DROP）时 read 会永久阻塞。
+        var tv = timeval(tv_sec: timeout, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         // CONNECT host:port HTTP/1.1
         let req = "CONNECT \(targetHost):\(targetPort) HTTP/1.1\r\nHost: \(targetHost):\(targetPort)\r\n\r\n"
         do {
@@ -39,6 +43,10 @@ enum HttpClient {
             guard parts.count >= 2, parts[0].hasPrefix("HTTP/"), Int(parts[1]) == 200 else {
                 throw HttpError(message: "HTTP 代理拒绝 CONNECT: \(statusLine)")
             }
+            // 隧道建立 → 清除收发超时（转发阶段由 Forwarder 管理）
+            var zero = timeval(tv_sec: 0, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero, socklen_t(MemoryLayout<timeval>.size))
             return fd
         } catch {
             close(fd)
