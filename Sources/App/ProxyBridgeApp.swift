@@ -26,10 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private weak var mainWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // 单实例保护：重复启动时让已运行实例置前，自己退出（防止双实例抢端口/状态错乱）
+        // 单实例保护：重复启动时让已运行实例置前，自己退出（防止双实例抢端口/状态错乱）。
+        // 竞态修复：两个实例几乎同时启动时若都"见对方就退"会互杀双双退出——
+        // 只有当对方 pid 比自己小（对方更早启动、是正统实例）时才让位；否则对方是竞争中的新实例，由对方退出。
         let mine = NSRunningApplication.current
         for other in NSWorkspace.shared.runningApplications
-        where other.bundleIdentifier == mine.bundleIdentifier && other.processIdentifier != mine.processIdentifier {
+        where other.bundleIdentifier == mine.bundleIdentifier && other.processIdentifier != mine.processIdentifier && other.processIdentifier < mine.processIdentifier {
             other.activate()
             NSApp.terminate(nil)
             return
