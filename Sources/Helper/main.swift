@@ -101,6 +101,12 @@ func applyRules(_ rules: [Rule]) -> (Bool, String) {
     for r in rules { _ = sh("pfctl -k \(r.target) >/dev/null 2>&1; true") }
     let (st, out) = sh("pfctl -a \(kAnchor) -f \(tmp) 2>&1")
     if st != 0 { return (false, out.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    // pf 总开关自愈：被外部关闭时规则在但不生效（实测坑：其他软件/手动 pfctl -d 后流量旁路 → 0连接·0B）
+    let (infoSt, infoOut) = sh("pfctl -s info 2>/dev/null")
+    if infoSt == 0, !infoOut.contains("Status: Enabled") {
+        _ = sh("pfctl -E >/dev/null 2>&1; true")
+        log("pf 总开关被关，已重新启用")
+    }
     // 持久化供开机恢复
     try? FileManager.default.createDirectory(atPath: (kRulesFile as NSString).deletingLastPathComponent,
                                              withIntermediateDirectories: true)

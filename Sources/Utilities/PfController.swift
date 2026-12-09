@@ -307,7 +307,9 @@ final class PfController {
         } catch { return .failure(error) }
         // 先杀掉目标主机的残留 state：旧 state（尤其 localPort 变更前的）会把新连接 SYN 当旧包吞掉（实测踩坑）
         let kills = rules.map { "pfctl -k \($0.target) >/dev/null 2>&1; true" }.joined(separator: " ")
-        return adminShell("\(kills); pfctl -a \(anchorName) -f \(anchorFile) >/dev/null 2>&1").map { _ in () }
+        // pf 总开关自愈：被外部关闭时规则在但不生效（实测坑：其他软件/手动 pfctl -d 后流量旁路 → 0连接·0B）
+        let pfEnable = "if pfctl -s info 2>/dev/null | grep -q 'Status: Enabled'; then :; else pfctl -E >/dev/null 2>&1; fi; "
+        return adminShell("\(kills); \(pfEnable)pfctl -a \(anchorName) -f \(anchorFile) >/dev/null 2>&1").map { _ in () }
     }
 
     /// 清空 anchor 规则（关 hijack；pf 总开关保持原状不动）。同时杀掉目标残留 state。
