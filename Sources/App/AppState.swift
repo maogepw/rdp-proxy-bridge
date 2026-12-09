@@ -241,14 +241,17 @@ final class AppState: ObservableObject {
         if on {
             if !PfController.isHelperReachable() {
                 log("🛠 安装特权助手服务（需要一次管理员密码）…")
+                NSApp.activate(ignoringOtherApps: true)
                 guard PfController.installHelper() else {
                     log("⚠️ 助手服务安装失败或已取消")
+                    Self.alert("助手服务未安装", "端口劫持需要特权助手服务。若取消了密码授权，可再次打开开关重试。")
                     return
                 }
                 log("✅ 助手服务已安装 — 以后不再询问密码")
             }
             guard PfController.isAnchorInstalled() || PfController.ensureAnchorInstalled() else {
                 log("⚠️ pf anchor 安装失败或已取消")
+                Self.alert("pf anchor 未安装", "写入 /etc/pf.conf 锚点需要管理员权限。若取消了密码授权，可再次打开开关重试。")
                 return
             }
             reapplyHijackRules()
@@ -294,6 +297,19 @@ final class AppState: ObservableObject {
             let line = "[\(Self.timeFmt.string(from: Date()))] \(m)"
             self.logs.append(line)
             if self.logs.count > 200 { self.logs.removeFirst(self.logs.count - 200) }
+        }
+    }
+
+    /// 模态提示（主线程）：用于权限类失败，日志面板收起时用户也能看到原因
+    static func alert(_ title: String, _ body: String) {
+        DispatchQueue.main.async {
+            let a = NSAlert()
+            a.alertStyle = .warning
+            a.messageText = title
+            a.informativeText = body
+            a.addButton(withTitle: "好")
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
         }
     }
 

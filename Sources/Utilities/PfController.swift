@@ -17,6 +17,7 @@
 //  5. bind 源地址 127.0.0.1 连外网 → EADDRNOTAVAIL（内核拒绝 loopback 源走外网路由），
 //     所以用源端口排除而不是源地址排除。
 import Foundation
+import AppKit
 
 struct PfRule: Equatable {
     let target: String   // IP 或主机名（pfctl 加载时解析）
@@ -191,7 +192,13 @@ final class PfController {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", "do shell script \"\(script.replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"]
+        // AppleScript 字符串字面量里反斜杠是转义符：必须先转义 \ 再转义 "，否则 awk 正则的 \. \* \/ 会被吃掉
+        let escaped = script
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        p.arguments = ["-e", "do shell script \"\(escaped)\" with administrator privileges"]
+        // 菜单栏 accessory 模式下密码框可能不前置 → 用户以为"没提示"，120s 超时开关回弹。先激活本 app。
+        NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
