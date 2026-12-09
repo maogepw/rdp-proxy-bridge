@@ -4,6 +4,7 @@ import SwiftUI
 struct DeviceRow: View {
     @EnvironmentObject var state: AppState
     let device: RemoteDevice
+    @State private var confirmDelete = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -42,6 +43,22 @@ struct DeviceRow: View {
                 Text("\(st.active) 连接 · \(Self.fmtBytes(st.bytes))")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.tertiary)
+            }
+
+            // 仅手动添加的设备可删除（Windows App / .rdp 来源由数据源管理）
+            if case .manual = device.source {
+                Button {
+                    confirmDelete = true
+                } label: {
+                    Image(systemName: "trash")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("删除这条手动添加的连接")
+                .confirmationDialog("删除“\(device.name.isEmpty ? device.host : device.name)”？", isPresented: $confirmDelete) {
+                    Button("删除", role: .destructive) { state.remove(device) }
+                    Button("取消", role: .cancel) {}
+                }
             }
 
             Toggle("", isOn: Binding(
