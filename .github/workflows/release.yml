@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14  # arm64 runner，Xcode 15.x（Swift 5.10 / 6）足够编译本项目的 SwiftUI 用法
+    runs-on: macos-15-intel  # 免费账号没有 macOS 14 arm64 runner 配额；Intel runner 可用且 SDK 足够编译 macosx14.0 target
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -23,9 +23,17 @@ jobs:
 
       - name: Build app and DMG
         # 本项目无 SPM/Xcode 工程，Makefile 用 swiftc 直接编译。
-        # TARGET 显式设为 macosx14.0，避免依赖本机 SDK 的 26.0 默认值；
+        # TARGET 按 runner 架构自动选 arm64 / x86_64：
         # 已用 macosx14.0 target 全量构建验证通过（含 SwiftUI .onChange 双参数用法）。
-        run: make dmg TARGET=arm64-apple-macosx14.0
+        run: |
+          ARCH=$(uname -m)
+          case "$ARCH" in
+            arm64) TARGET=arm64-apple-macosx14.0 ;;
+            x86_64) TARGET=x86_64-apple-macosx14.0 ;;
+            *) echo "unsupported arch: $ARCH"; exit 1 ;;
+          esac
+          echo "Building with TARGET=$TARGET"
+          make dmg TARGET="$TARGET"
 
       - name: Verify artifact
         run: |
