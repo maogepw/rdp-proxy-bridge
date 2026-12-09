@@ -89,9 +89,7 @@ struct ContentView: View {
                 }
                 Spacer()
             }
-            if showLogs {
-                LogPanel(logs: state.logs)
-            }
+            // LogPanel 只在 deviceList 的 overlay 里渲染一份（此前此处还有一份 → 双日志窗）
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .background(.bar)

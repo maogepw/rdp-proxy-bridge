@@ -63,9 +63,10 @@ final class AppState: ObservableObject {
         refresh { _ in
             self.restoreProxyState()
             // 上次异常退出（崩溃/强杀）可能留下指向死桥的 rdr → 启动时静默检测并清理。
-            // （pf 规则重下发已挪进 restoreProxyState：恢复设备后统一补一次，避免与 devices 更新竞态。）
+            // 仅 hijackEnabled=false 时清理：劫持开着时规则是合法的（helper 开机恢复或 restore 刚下发），
+            // 之前无脑清理会把 restore 刚补发的规则删掉（竞态 bug，0连接·0B 的根因之一）。
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                guard let self, PfController.isAnchorInstalled() else { return }
+                guard let self, !self.hijackEnabled, PfController.isAnchorInstalled() else { return }
                 if let nat = PfController.currentRules(), nat.contains("rdr") {
                     self.log("⚠️ 检测到残留 pf 规则（上次未正常清理），正在清除…")
                     if case .failure(let e) = PfController.clearRules() {
@@ -116,10 +117,13 @@ final class AppState: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let discovered = self.scanner.scanAll()
+            // 手动设备并入（同 host:port 以扫描到的为准）
+            let discoveredKeys = Set(discovered.map { "\($0.host):\($0.port)" })
+            let manual = self.loadManualDevices().filter { !discoveredKeys.contains("\($0.host):\($0.port)") }
             DispatchQueue.main.async {
                 var old: [String: RemoteDevice] = [:]
                 for d in self.devices { old["\(d.host):\(d.port)"] = d }
-                self.devices = discovered.map { d in
+                self.devices = (discovered + manual).map { d in
                     var m = d
                     if let o = old["\(d.host):\(d.port)"] {
                         m.id = o.id
@@ -141,7 +145,25 @@ final class AppState: ObservableObject {
         d.proxyEnabled = false
         devices.append(d)
         devices.sort { $0.displayName < $1.displayName }
+        saveManualDevices()
         log("已添加: \(d.displayName)")
+    }
+
+    // MARK: 手动设备持久化（重启/刷新后不丢）
+
+    func loadManualDevices() -> [RemoteDevice] {
+        guard let arr = UserDefaults.standard.array(forKey: "manualDevices") as? [[String: String]] else { return [] }
+        return arr.compactMap { dict in
+            guard let name = dict["name"], let host = dict["host"], let portStr = dict["port"], let port = Int(portStr) else { return nil }
+            return RemoteDevice(name: name, host: host, port: port, username: nil, source: .manual)
+        }
+    }
+
+    private func saveManualDevices() {
+        let arr: [[String: String]] = devices.filter { $0.source == .manual }.map {
+            ["name": $0.name, "host": $0.host, "port": String($0.port)]
+        }
+        UserDefaults.standard.set(arr, forKey: "manualDevices")
     }
 
     /// 上游代理设置变更后重启所有运行中的桥（端口复用，Windows App 地址不变）。
@@ -188,7 +210,7 @@ final class AppState: ObservableObject {
     }
 
     private func restoreProxyState() {
-        guard let map = UserDefaults.standard.dictionary(forKey: "proxyEnabledMap") as? [String: Int] else { return }
+        let map = (UserDefaults.standard.dictionary(forKey: "proxyEnabledMap") as? [String: Int]) ?? [:]
         var restored = false
         for d in devices where d.proxyEnabled == false {
             if let lp = map["\(d.host):\(d.port)"], lp > 0 {
@@ -202,9 +224,11 @@ final class AppState: ObservableObject {
                 }
             }
         }
-        // 劫持持久化为开：恢复完设备后补下发一次 pf 规则（不弹框，anchor 已在）。
-        // 之前 pf 规则清理已挪到 willTerminate/外部残留检测，这里只在下发前清一次旧的。
-        if restored && hijackEnabled && PfController.isAnchorInstalled() {
+        // 劫持持久化为开：无论是否恢复到设备都重发一次 pf 规则，保证「规则 = 当前启用设备」不变量。
+        // （helper 开机会恢复旧 rules.json 快照；若本次没有设备被恢复，旧快照会把流量引到无桥端口 → 拒连。）
+        _ = restored
+        NSLog("PB-DEBUG restoreProxyState: restored=%d hijack=%d anchor=%d map=%d", restored ? 1 : 0, hijackEnabled ? 1 : 0, PfController.isAnchorInstalled() ? 1 : 0, map.count)
+        if hijackEnabled && PfController.isAnchorInstalled() {
             reapplyHijackRules()
         }
     }
@@ -244,6 +268,7 @@ final class AppState: ObservableObject {
             guard d.proxyEnabled, let lp = d.proxyPort else { return nil }
             return PfRule(target: d.host, port: d.port, localPort: lp)
         }
+        NSLog("PB-DEBUG reapplyHijackRules: %d rules", rules.count)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if case .failure(let e) = PfController.apply(rules: rules) {
                 self?.log("⚠️ pf 规则下发失败: \(e.localizedDescription)")
@@ -258,6 +283,10 @@ final class AppState: ObservableObject {
             }
         }
         devices.removeAll { $0.id == device.id }
+        saveManualDevices()
+        persistProxyState()          // 清掉该设备的持久化条目，防止重启后恢复出孤儿桥
+        if hijackEnabled { reapplyHijackRules() }  // 同步删除其 pf 规则，防止残留规则劫持已删设备
+        log("已移除: \(device.displayName)")
     }
 
     func log(_ m: String) {
