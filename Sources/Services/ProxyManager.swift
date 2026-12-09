@@ -10,11 +10,28 @@ final class ProxyManager {
 
     private(set) var clash: ClashInfo = ClashInfo()
 
+    /// 用户自定义上游代理（nil = 自动检测 Clash）
+    var customProxyHost: String?
+    var customProxyPort: Int?
+    var customProxyKind: Forwarder.ProxyKind?
+
     var onLog: ((String) -> Void)?
 
     func refreshClash() -> ClashInfo {
         lock.lock(); clash = detector.detect(); lock.unlock()
         return clash
+    }
+
+    /// 解析上游代理（优先用户自定义，其次 Clash 自动检测）
+    private func resolveUpstream() throws -> (host: String, port: Int, kind: Forwarder.ProxyKind) {
+        if let p = customProxyPort, let k = customProxyKind {
+            return (customProxyHost ?? "127.0.0.1", p, k)
+        }
+        let clashInfo = refreshClash()
+        if let p = clashInfo.socksPort { return ("127.0.0.1", p, .socks5) }
+        if let p = clashInfo.mixedPort { return ("127.0.0.1", p, .socks5) }
+        if let p = clashInfo.httpPort { return ("127.0.0.1", p, .http) }
+        throw pmError("Clash 不可用（SOCKS/HTTP 端口未探到），无法开启代理")
     }
 
     /// 为设备开启代理：分配端口、起 Forwarder，回写 device.proxyPort。
@@ -25,10 +42,7 @@ final class ProxyManager {
             device.proxyPort = existing.localPort
             return existing.localPort
         }
-        let clashInfo = refreshClash()
-        guard let (socksPort, _) = bestSocks(clashInfo) else {
-            throw pmError("Clash 不可用（SOCKS 端口未探到），无法开启代理")
-        }
+        let upstream = try resolveUpstream()
         var port: Int?
         if let p = preferredLocalPort, PortAllocator.isFree(port: p) { port = p }
         if port == nil { port = allocator.allocate() }
@@ -36,14 +50,16 @@ final class ProxyManager {
             throw pmError("无可用本地端口（范围已用尽）")
         }
         let f = Forwarder(localPort: port, targetHost: device.host, targetPort: device.port,
-                         socksPort: socksPort)
+                         socksHost: upstream.host, socksPort: upstream.port,
+                         proxyKind: upstream.kind)
         f.onError = { [weak self] m in self?.log(m) }
         try f.start()
         lock.lock(); forwarders[device.id] = f; lock.unlock()
 
         device.proxyEnabled = true
         device.proxyPort = port
-        log("已启动: \(device.name) → 127.0.0.1:\(port) → SOCKS:\(socksPort) → \(device.host):\(device.port)")
+        let kindLabel = upstream.kind == .http ? "HTTP" : "SOCKS"
+        log("已启动: \(device.name) → 127.0.0.1:\(port) → \(kindLabel):\(upstream.port) → \(device.host):\(device.port)")
         return port
     }
 
@@ -73,12 +89,6 @@ final class ProxyManager {
     }
 
     // MARK: helpers
-
-    private func bestSocks(_ info: ClashInfo) -> (Int, ClashInfo.ProxyKind)? {
-        if let p = info.socksPort { return (p, .socks5) }
-        if let p = info.mixedPort { return (p, .socks5) }
-        return nil
-    }
 
     private func log(_ m: String) { onLog?(m) }
 

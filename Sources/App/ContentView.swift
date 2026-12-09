@@ -20,25 +20,78 @@ struct ContentView: View {
         .sheet(isPresented: $showAddSheet) { AddDeviceSheet() }
     }
 
-    // MARK: Clash 状态栏
+    // MARK: Clash / 上游代理状态栏
 
     private var clashBar: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(state.clash.status == .connected ? Color.green : Color.orange)
-                .frame(width: 9, height: 9)
-            Text(clashStatusText)
-                .font(.callout)
-            if let p = state.clash.socksPort ?? state.clash.mixedPort {
-                Text(verbatim: "SOCKS :\(p)")
-                    .font(.caption.monospaced())
+        VStack(spacing: 6) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(state.clash.status == .connected ? Color.green : Color.orange)
+                    .frame(width: 9, height: 9)
+                Text(clashStatusText)
+                    .font(.callout)
+                if let p = state.clash.socksPort ?? state.clash.mixedPort {
+                    Text(verbatim: "SOCKS :\(p)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { showLogs.toggle() } label: {
+                    Image(systemName: showLogs ? "chevron.up" : "chevron.down")
+                }
+                .help("日志")
+            }
+            // 上游代理设置行：自动检测 / 手动（HTTP·SOCKS5 + 端口）
+            HStack(spacing: 8) {
+                Text("代理")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                Picker("", selection: Binding(
+                    get: { state.proxyModeAuto },
+                    set: { newValue in
+                        state.proxyModeAuto = newValue
+                        state.applyProxySettings()
+                        state.restartAllBridges()
+                    }
+                )) {
+                    Text("自动检测 Clash").tag(true)
+                    Text("手动设置").tag(false)
+                }
+                .labelsHidden()
+                .frame(width: 140)
+                if !state.proxyModeAuto {
+                    let bridgesBusy = state.devices.contains { $0.proxyEnabled }
+                    Picker("", selection: Binding(
+                        get: { state.proxyKindHTTP },
+                        set: { newValue in
+                            state.proxyKindHTTP = newValue
+                            state.applyProxySettings()
+                            state.restartAllBridges()
+                        }
+                    )) {
+                        Text("SOCKS5").tag(false)
+                        Text("HTTP").tag(true)
+                    }
+                    .labelsHidden()
+                    .frame(width: 100)
+                    .disabled(bridgesBusy)
+                    .help(bridgesBusy ? "有桥在运行时需先全部关闭才能切换" : "")
+                    TextField("端口", text: Binding(
+                        get: { state.proxyPortText },
+                        set: { newValue in
+                            state.proxyPortText = newValue
+                            state.applyProxySettings()
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 70)
+                    .font(.caption.monospaced())
+                }
+                Spacer()
             }
-            Spacer()
-            Button { showLogs.toggle() } label: {
-                Image(systemName: showLogs ? "chevron.up" : "chevron.down")
+            if showLogs {
+                LogPanel(logs: state.logs)
             }
-            .help("日志")
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .background(.bar)

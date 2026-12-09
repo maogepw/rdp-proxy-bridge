@@ -12,6 +12,17 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(hijackEnabled, forKey: "hijackEnabled") }
     }
 
+    // 上游代理：auto = 自动检测 Clash；manual = 用户自选模式+端口
+    @Published var proxyModeAuto = true {
+        didSet { UserDefaults.standard.set(proxyModeAuto, forKey: "proxyModeAuto") }
+    }
+    @Published var proxyKindHTTP = false {   // false=SOCKS5, true=HTTP
+        didSet { UserDefaults.standard.set(proxyKindHTTP, forKey: "proxyKindHTTP") }
+    }
+    @Published var proxyPortText = "7890" {
+        didSet { UserDefaults.standard.set(proxyPortText, forKey: "proxyPortText") }
+    }
+
     let manager = ProxyManager()
     let scanner = ConnectionScanner()
     private var timer: Timer?
@@ -19,6 +30,10 @@ final class AppState: ObservableObject {
     init() {
         manager.onLog = { [weak self] m in self?.log(m) }
         hijackEnabled = UserDefaults.standard.bool(forKey: "hijackEnabled")
+        proxyModeAuto = UserDefaults.standard.object(forKey: "proxyModeAuto") as? Bool ?? true
+        proxyKindHTTP = UserDefaults.standard.bool(forKey: "proxyKindHTTP")
+        proxyPortText = UserDefaults.standard.string(forKey: "proxyPortText") ?? "7890"
+        applyProxySettings()
         // 退出时清理转发器（commands 闭包不能引用 @StateObject，见 ProxyBridgeApp 注释）
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
@@ -26,6 +41,20 @@ final class AppState: ObservableObject {
             self?.stop()
             // 桥已停，残留 rdr 会把设备流量导进不存在的端口 → 必须清
             if PfController.isAnchorInstalled() { _ = PfController.clearRules() }
+        }
+    }
+
+    /// 把界面上的代理模式/端口应用到 ProxyManager（切换后需重启各桥生效）
+    func applyProxySettings() {
+        if proxyModeAuto {
+            manager.customProxyHost = nil
+            manager.customProxyPort = nil
+            manager.customProxyKind = nil
+        } else {
+            let kind: Forwarder.ProxyKind = proxyKindHTTP ? .http : .socks5
+            manager.customProxyKind = kind
+            manager.customProxyHost = "127.0.0.1"
+            manager.customProxyPort = Int(proxyPortText.trimmingCharacters(in: .whitespaces))
         }
     }
 
@@ -113,6 +142,24 @@ final class AppState: ObservableObject {
         devices.append(d)
         devices.sort { $0.displayName < $1.displayName }
         log("已添加: \(d.displayName)")
+    }
+
+    /// 上游代理设置变更后重启所有运行中的桥（端口复用，Windows App 地址不变）。
+    func restartAllBridges() {
+        let running = devices.enumerated().filter { $0.element.proxyEnabled }.map { $0.offset }
+        guard !running.isEmpty else { return }
+        for idx in running {
+            let d = devices[idx]
+            manager.disable(&devices[idx])
+            do {
+                _ = try manager.enable(&devices[idx], preferredLocalPort: d.proxyPort)
+            } catch {
+                log("⚠️ \(d.name) 重启失败: \(error.localizedDescription)")
+            }
+        }
+        persistProxyState()
+        if hijackEnabled { reapplyHijackRules() }
+        log("🔁 已按新代理设置重启 \(running.count) 个桥")
     }
 
     /// 开关某设备的代理。

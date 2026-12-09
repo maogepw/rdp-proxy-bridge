@@ -54,6 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let login = NSMenuItem(title: "开机自启", action: #selector(toggleLoginItem), keyEquivalent: "")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
+        // 服务助手卸载入口（放菜单里防误点：点击弹确认框）
+        let helper = NSMenuItem(title: "服务助手(卸载)", action: #selector(uninstallHelperItem), keyEquivalent: "")
+        menu.addItem(helper)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出 RDP Proxy Bridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp  // terminate: 在 NSApp 上，不能指 self（否则 validate 失败灰掉）
@@ -93,8 +96,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // 卸载特权助手不在菜单里做（防误点导致反复弹密码）；
-    // 卸载入口 = app 包内 scripts/uninstall-helper.sh（随卸载软件执行）。
+    // 卸载特权助手：菜单入口 + 确认框（防误点导致反复弹密码）。
+    @objc private func uninstallHelperItem(_ sender: NSMenuItem) {
+        let alert = NSAlert()
+        alert.messageText = "卸载特权助手？"
+        alert.informativeText = "将停止并删除系统服务（pf 规则一并清理）。之后开关劫持会重新弹密码安装助手。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "卸载")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if PfController.uninstallHelper() {
+            logHelperResult("✅ 特权助手已卸载")
+        } else {
+            logHelperResult("❌ 卸载失败（可能已不存在）")
+        }
+    }
+
+    private func logHelperResult(_ m: String) {
+        NSLog("PB-DEBUG helper: %@", m)
+    }
 
     // MARK: - 主窗口：点红叉只隐藏，不销毁（常驻菜单栏体验）
 

@@ -5,6 +5,12 @@ import Darwin
 
 final class Forwarder {
     /// 防环直连固定源端口；PfController 的 pf 规则用 `port != 该值` 排除回流。
+    /// 上游代理类型
+    enum ProxyKind {
+        case socks5
+        case http
+    }
+
     static let loopBreakPort = 17890
 
     let localPort: Int
@@ -12,6 +18,8 @@ final class Forwarder {
     let targetPort: Int
     let socksHost: String
     let socksPort: Int
+    /// 上游代理类型：socks5（默认）或 http（CONNECT 隧道）
+    let proxyKind: ProxyKind
 
     private var listenFD: Int32 = -1
     private var acceptThread: Thread?
@@ -30,12 +38,14 @@ final class Forwarder {
     var onError: ((String) -> Void)?
 
     init(localPort: Int, targetHost: String, targetPort: Int,
-         socksHost: String = "127.0.0.1", socksPort: Int) {
+         socksHost: String = "127.0.0.1", socksPort: Int,
+         proxyKind: ProxyKind = .socks5) {
         self.localPort = localPort
         self.targetHost = targetHost
         self.targetPort = targetPort
         self.socksHost = socksHost
         self.socksPort = socksPort
+        self.proxyKind = proxyKind
     }
 
     // MARK: 生命周期
@@ -154,13 +164,20 @@ final class Forwarder {
                 up = try directConnect(srcPort: Forwarder.loopBreakPort)
             } else {
                 do {
-                    up = try Socks5Client.connect(
-                        targetHost: targetHost, targetPort: targetPort,
-                        proxyHost: socksHost, proxyPort: socksPort)
+                    switch proxyKind {
+                    case .socks5:
+                        up = try Socks5Client.connect(
+                            targetHost: targetHost, targetPort: targetPort,
+                            proxyHost: socksHost, proxyPort: socksPort)
+                    case .http:
+                        up = try HttpClient.connect(
+                            targetHost: targetHost, targetPort: targetPort,
+                            proxyHost: socksHost, proxyPort: socksPort)
+                    }
                 } catch {
                     // Clash 挂了但 pf 仍在弹流 → 重定向连接兜底直连
                     if redirected {
-                        onError?("SOCKS \(socksHost):\(socksPort) 失败(\(error))，重定向连接改直连 \(targetHost):\(targetPort)")
+                        onError?("\(proxyKind == .http ? "HTTP" : "SOCKS") \(socksHost):\(socksPort) 失败(\(error))，重定向连接改直连 \(targetHost):\(targetPort)")
                         up = try directConnect(srcPort: Forwarder.loopBreakPort)
                     } else {
                         throw error

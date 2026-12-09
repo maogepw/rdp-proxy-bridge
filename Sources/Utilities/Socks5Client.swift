@@ -33,7 +33,7 @@ enum Socks5Client {
 
     // MARK: - TCP
 
-    private static func openTCP(host: String, port: Int, timeout: TimeInterval) throws -> Int32 {
+    static func openTCP(host: String, port: Int, timeout: TimeInterval) throws -> Int32 {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Socks5Error.io("socket(): \(String(cString: strerror(errno)))") }
 

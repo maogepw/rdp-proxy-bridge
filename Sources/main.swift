@@ -160,30 +160,35 @@ case "proxy":
         print("需要 host:port"); exit(64)
     }
     let socksS = flagValue("--socks")
+    let httpS = flagValue("--http")
     let localS = flagValue("--local")
     var target = RemoteDevice(name: "cli", host: host, port: port, username: nil, source: .manual)
-    var socks = 0
-    if let s = socksS, let sp = Int(s) { socks = sp }
+    var upPort = 0
+    var upKind: Forwarder.ProxyKind = .socks5
+    if let s = socksS, let sp = Int(s) { upPort = sp; upKind = .socks5 }
+    else if let s = httpS, let sp = Int(s) { upPort = sp; upKind = .http }
     else {
         let c = ClashDetector().detect()
-        guard let (bp, _) = (c.socksPort ?? c.mixedPort).map({ ($0, ClashInfo.ProxyKind.socks5) }) else {
-            print("未指定 --socks，且未探到 Clash 端口"); exit(1)
-        }
-        socks = bp
+        if let p = c.socksPort ?? c.mixedPort { upPort = p; upKind = .socks5 }
+        else if let p = c.httpPort { upPort = p; upKind = .http }
+        else { print("未指定 --socks/--http，且未探到 Clash 端口"); exit(1) }
     }
     let mgr = ProxyManager()
     mgr.onLog = { print($0) }
     // 手动指定 local 端口：通过 allocator 不好塞，这里直接用 Forwarder
     if let ls = localS, let lp = Int(ls) {
-        let f = Forwarder(localPort: lp, targetHost: host, targetPort: port, socksPort: socks)
+        let f = Forwarder(localPort: lp, targetHost: host, targetPort: port, socksPort: upPort, proxyKind: upKind)
         f.onError = { print("ERR: \($0)") }
         do { try f.start() } catch { print("启动失败: \(error)"); exit(1) }
-        print("监听 127.0.0.1:\(lp) → SOCKS:\(socks) → \(host):\(port)  (Ctrl-C 停止)")
+        print("监听 127.0.0.1:\(lp) → \(upKind == .http ? "HTTP" : "SOCKS"):\(upPort) → \(host):\(port)  (Ctrl-C 停止)")
         RunLoop.main.run()
     } else {
+        mgr.customProxyKind = upKind
+        mgr.customProxyHost = "127.0.0.1"
+        mgr.customProxyPort = upPort
         do {
             let lp = try mgr.enable(&target)
-            print("监听 127.0.0.1:\(lp) → SOCKS:\(socks) → \(host):\(port)  (Ctrl-C 停止)")
+            print("监听 127.0.0.1:\(lp) → \(upKind == .http ? "HTTP" : "SOCKS"):\(upPort) → \(host):\(port)  (Ctrl-C 停止)")
             RunLoop.main.run()
         } catch { print("启动失败: \(error)"); exit(1) }
     }
