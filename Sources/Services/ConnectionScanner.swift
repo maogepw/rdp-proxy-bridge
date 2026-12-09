@@ -132,13 +132,20 @@ final class ConnectionScanner {
     private func rdpUrls(under dir: URL, maxDepth: Int) -> [URL] {
         var out: [URL] = []
         let fm = FileManager.default
+        // 逐层遍历，depth 随目录层级递增；不再用 enumerator(at:)（它自身递归，depth 恒为 0，
+        // 导致 maxDepth 形同虚设，把 ~/Documents 深层目录里的开发测试 .rdp 也扫进设备列表）。
         var stack: [(URL, Int)] = [(dir, 0)]
         while let (d, depth) = stack.popLast() {
-            guard depth < maxDepth else { continue }
-            guard let en = fm.enumerator(at: d, includingPropertiesForKeys: [.isRegularFileKey],
-                                         options: [.skipsHiddenFiles]) else { continue }
-            for case let url as URL in en {
-                if url.pathExtension.lowercased() == "rdp" { out.append(url) }
+            guard let entries = try? fm.contentsOfDirectory(
+                at: d, includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]) else { continue }
+            for url in entries {
+                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir {
+                    if depth < maxDepth { stack.append((url, depth + 1)) }
+                } else if url.pathExtension.lowercased() == "rdp" {
+                    out.append(url)
+                }
             }
         }
         return out

@@ -87,7 +87,6 @@ Sources/
   main.swift      CLI 入口
 docs/             技术文档
 scripts/          测试辅助脚本
-test-rdp/         测试用 .rdp 样本
 ```
 
 ## 已知限制
