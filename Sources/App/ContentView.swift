@@ -64,7 +64,6 @@ struct ContentView: View {
                 .labelsHidden()
                 .frame(width: 140)
                 if !state.proxyModeAuto {
-                    let bridgesBusy = state.devices.contains { $0.proxyEnabled }
                     Picker("", selection: Binding(
                         get: { state.proxyKindHTTP },
                         set: { newValue in
@@ -78,8 +77,7 @@ struct ContentView: View {
                     }
                     .labelsHidden()
                     .frame(width: 100)
-                    .disabled(bridgesBusy)
-                    .help(bridgesBusy ? "有桥在运行时需先全部关闭才能切换" : "")
+                    .help("切换协议后自动重启所有运行中的桥")
                     TextField("端口", text: Binding(
                         get: { state.proxyPortText },
                         set: { newValue in
