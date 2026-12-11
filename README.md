@@ -18,7 +18,7 @@ RDP Proxy Bridge 的做法：
 
 | 功能 | 说明 |
 |---|---|
-| 📋 设备列表 | 自动读取 Windows App 的 Core Data 数据库，显示所有已保存设备（名称/地址/用户名）；也可手动添加 |
+| 📋 设备列表 | 可选自动读取 Windows App 的 Core Data 数据库（设置里开关）；也可手动添加 / 放 `.rdp` 文件，全程不访问其他 App 数据 |
 | 🔀 单设备代理开关 | 打开后本机监听 `127.0.0.1:19000+`，RDP 流量经 SOCKS5 或 HTTP 代理转发进 Clash |
 | 🕳 端口劫持（pf） | 用 macOS pf 把发往目标 IP:3389 的流量重定向进桥接端口，Windows App 无需改地址 |
 | 📡 Clash 代理设置 | 自动探测（SOCKS/mixed/HTTP）；也可手动选协议（SOCKS5/HTTP）+ 自定义端口，改完自动重启桥 |
@@ -29,6 +29,7 @@ RDP Proxy Bridge 的做法：
 
 ## 使用方法
 
+0. 顶部「允许读取 Windows App 连接」默认关闭：此时完全不访问其他 App 数据，macOS 不会再弹「ProxyBridge 想访问其他 App 的数据」。用「添加连接」手动录入，或把 `.rdp` 文件放进 `~/Documents/RDP Files` 即可。需要自动同步 Windows App 里保存的电脑时，再打开该开关并点一次「允许」（macOS 每次重建/重签 App 后会重新索要此授权）。
 1. 配置代理：默认「自动检测 Clash」。若你的 Clash 用了非标准端口，把顶部「代理」切成「手动设置」，选择 SOCKS5 或 HTTP，并填入代理端口（改完自动重启已开的桥，状态栏实时反映）。
 2. 打开目标设备的开关。
 3. 二选一：

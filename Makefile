@@ -46,6 +46,11 @@ app: helper
 	cp scripts/uninstall-helper.sh $(BIN)/ProxyBridge.app/Contents/Scripts/
 	chmod +x $(BIN)/ProxyBridge.app/Contents/Scripts/uninstall-helper.sh
 	@test -f Resources/AppIcon.icns && cp Resources/AppIcon.icns $(BIN)/ProxyBridge.app/Contents/Resources/AppIcon.icns || true
+	# ad-hoc 默认 designated requirement 绑定 cdhash（每次重编都会变 → TCC "访问其他 App 数据"授权失效反复弹）。
+	# 固定为 identifier requirement：同一 Bundle ID 重建后 requirement 不变，已授予的 TCC 授权可续用。
+	@codesign --force --sign - --identifier local.yg.rdp-proxy-bridge \
+		--requirements '=designated => identifier "local.yg.rdp-proxy-bridge"' \
+		--timestamp=none $(BIN)/ProxyBridge.app >/dev/null
 	@echo "built: $(BIN)/ProxyBridge.app"
 
 dmg: app

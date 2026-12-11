@@ -9,7 +9,8 @@ struct ProxyBridgeApp: App {
     @StateObject private var state = AppState()
 
     var body: some Scene {
-        WindowGroup("RDP Proxy Bridge") {
+        // id 固定：让 showMainWindow 的 openWindow(id:) 兜底能精确重建这一个窗口
+        WindowGroup("RDP Proxy Bridge", id: "main") {
             ContentView()
                 .environmentObject(state)
         }
@@ -23,7 +24,9 @@ struct ProxyBridgeApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
-    private weak var mainWindow: NSWindow?
+    // 必须强引用：开机自启时 SwiftUI 可能先建窗再回收，weak 引用会变 nil，
+    // 导致 delegate 挂不上、windowShouldClose 不触发、关窗销毁窗口 → Dock 残留。
+    private var mainWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 单实例保护：重复启动时让已运行实例置前，自己退出（防止双实例抢端口/状态错乱）。
@@ -37,11 +40,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         setupStatusItem()
-        // SwiftUI 窗口在 didFinishLaunching 之后才建，轮询找主窗口挂 delegate
+        // SwiftUI 窗口在 didFinishLaunching 之后才建。
+        // 开机自启时系统忙、窗口可能晚于固定轮询出现，所以除几次即时轮询外，
+        // 再监听 NSWindow.didBecomeKeyNotification：窗口一上屏立刻挂 delegate。
         for delay in [0.3, 0.8, 1.5, 2.5] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.adoptMainWindow()
             }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let w = note.object as? NSWindow, self?.isMainWindow(w) == true else { return }
+            self?.adoptMainWindow()
         }
     }
 
@@ -71,18 +82,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func showMainWindow() {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        // 先找任何还活着的窗口（含被 orderOut 隐藏的）——绝不新建，
+        // 先找任何还活着的窗口（含被 orderOut 隐藏的）——绝不盲目新建，
         // 否则 WindowGroup 会再开一个窗口（swiftc 构建下曾出现双窗口）。
-        if let w = mainWindow ?? NSApp.windows.first(where: {
-            $0.styleMask.contains(.titled) && $0.contentView != nil && !($0 is NSPanel)
-        }) {
+        if let w = liveMainWindow() {
             mainWindow = w
             w.delegate = self
             w.makeKeyAndOrderFront(nil)
-        } else {
-            // 窗口被彻底释放的兜底：走 AppKit 的"新建窗口"（WindowGroup 会响应）
-            NSApp.sendAction(Selector(("newDocument:")), to: nil, from: nil)
+        } else if let reopen = openMainWindow {
+            // 窗口被彻底释放的兜底：由 SwiftUI 视图注入的 openWindow(id:) 精确重建。
+            // 绝不能发 newDocument: —— 本 app 无 document 架构，会弹
+            // "No document could be created."（用户实测的 Dock 报错根因）。
+            reopen()
         }
+    }
+
+    /// SwiftUI 视图通过 @Environment(\.openWindow) 注入的窗口重建闭包
+    var openMainWindow: (() -> Void)?
+
+    /// 是否是我们关心的主窗口（与 adoptMainWindow 的判定保持一致）
+    func isMainWindow(_ w: NSWindow) -> Bool {
+        w.styleMask.contains(.titled) && w.contentView != nil && !(w is NSPanel)
+    }
+
+    /// 找出仍活着的主窗口（含被 orderOut 隐藏的）
+    private func liveMainWindow() -> NSWindow? {
+        if let w = mainWindow, w.contentView != nil { return w }
+        return NSApp.windows.first(where: isMainWindow)
     }
 
     @objc private func toggleLoginItem(_ sender: NSMenuItem) {
@@ -123,28 +148,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func adoptMainWindow() {
         // 去重：swiftc 构建下 WindowGroup 可能开出多个 titled 窗口（实测），
         // 只保留 mainWindow，其余直接关掉。
-        let titled = NSApp.windows.filter {
-            $0.styleMask.contains(.titled) && $0.contentView != nil && !($0 is NSPanel)
-        }
-        if titled.count > 1, let keep = mainWindow ?? titled.first {
+        let titled = NSApp.windows.filter(isMainWindow)
+        // 必须先选好"保留谁"再去重，且只能用仍活着的 mainWindow：
+        // 不能去重后再取 titled.first——那个可能正是刚被 close 掉的新窗口（顺序不定）。
+        let keep = (mainWindow.flatMap { $0.contentView != nil ? $0 : nil }) ?? titled.first
+        if titled.count > 1, let keep = keep {
             for w in titled where w !== keep { w.close() }
         }
-        guard mainWindow == nil else { return }
-        NSLog("PB-DEBUG windows: %@", NSApp.windows.map { "\($0.className) titled=\($0.styleMask.contains(.titled)) frame=\($0.frame) visible=\($0.isVisible)" }.joined(separator: " | "))
-        if let w = NSApp.windows.first(where: {
-            $0.styleMask.contains(.titled) && $0.contentView != nil && !($0 is NSPanel)
-        }) {
+        // 每次都重新挂 delegate 并刷新强引用（开窗/关窗后 SwiftUI 可能换 delegate）。
+        // 不能 guard mainWindow != nil 提前返回——这正是开机自启时 delegate 丢失的根源。
+        guard let w = keep, w.contentView != nil else { return }
+        if mainWindow !== w {
             mainWindow = w
-            w.delegate = self
             w.isRestorable = false  // 防 0×0 frame 被持久化毒化下次启动（配合 Info.plist NSQuitAlwaysKeepsWindows）
-            // swiftc 无 Xcode 构建下 SwiftUI 窗口间歇性停在 0×0 未布局状态（实测）：
-            // 显式给尺寸并强制上屏，保证窗口一定可见。
-            if w.frame.width < 100 || w.frame.height < 100 {
-                w.setContentSize(NSSize(width: 900, height: 452))
-                w.center()
-            }
-            w.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+        }
+        w.delegate = self
+        NSLog("PB-DEBUG windows: %@", NSApp.windows.map { "\($0.className) titled=\($0.styleMask.contains(.titled)) frame=\($0.frame) visible=\($0.isVisible)" }.joined(separator: " | "))
+        // swiftc 无 Xcode 构建下 SwiftUI 窗口间歇性停在 0×0 未布局状态（实测）：
+        // 显式给尺寸并强制上屏，保证窗口一定可见。
+        if w.frame.width < 100 || w.frame.height < 100 {
+            w.setContentSize(NSSize(width: 900, height: 452))
+            w.center()
         }
     }
 
@@ -156,9 +180,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // 不论有无"可见"窗口都走 showMainWindow：它只复用已有窗口、绝不新建
+        // 关键：返回 false，阻止 SwiftUI WindowGroup 在 reopen 时再建一个新窗口。
+        // 我们自己只把已 orderOut 的隐藏窗口重新显示（见 showMainWindow）。
+        // 之前返回 true 时 SwiftUI 仍会开新窗 → 双窗口（实测日志 titled=2）。
         showMainWindow()
-        return true
+        // reopen 后异步再清理一次：WindowGroup 若抢先建了第二个窗口，延迟关掉。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.adoptMainWindow()
+        }
+        return false
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

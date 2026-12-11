@@ -117,8 +117,10 @@ final class ConnectionScanner {
         return String(cString: c)
     }
 
-    func scanAll() -> [RemoteDevice] {
-        var all = scanWindowsApp()
+    /// includeWindowsApp=false 时完全不碰 Windows App 沙盒容器，避免触发
+    /// macOS 的 "App 想访问其他 App 数据" 授权弹窗（重签名/重编后每次都会弹）。
+    func scanAll(includeWindowsApp: Bool = true) -> [RemoteDevice] {
+        var all = includeWindowsApp ? scanWindowsApp() : []
         var seen = Set(all.map { "\($0.host):\($0.port)" })
         for d in scanRdpFiles() where !seen.contains("\(d.host):\(d.port)") {
             seen.insert("\(d.host):\(d.port)")

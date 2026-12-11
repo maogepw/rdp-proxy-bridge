@@ -1,8 +1,10 @@
 // App/ContentView.swift — 主界面
 import SwiftUI
+import AppKit
 
 struct ContentView: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.openWindow) private var openWindow
     @State private var showAddSheet = false
     @State private var showLogs = false
 
@@ -15,7 +17,14 @@ struct ContentView: View {
             bottomBar
         }
         .frame(minWidth: 560, minHeight: 420)
-        .onAppear { state.start() }
+        .onAppear {
+            // 把 SwiftUI 的窗口重建能力注入 AppDelegate，替代会弹
+            // "No document could be created." 的 newDocument: 兜底。
+            if let app = NSApplication.shared.delegate as? AppDelegate {
+                app.openMainWindow = { openWindow(id: "main") }
+            }
+            state.start()
+        }
         .onDisappear { state.stop() }
         .sheet(isPresented: $showAddSheet) { AddDeviceSheet() }
     }
@@ -95,6 +104,19 @@ struct ContentView: View {
                     // （逐字输入就重启会反复断连，故 debounce；不必按回车）
                     .onChange(of: state.proxyPortText) { state.schedulePortRestart() }
                 }
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                Toggle("允许读取 Windows App 连接", isOn: Binding(
+                    get: { state.scanWindowsAppEnabled },
+                    set: { newValue in state.scanWindowsAppEnabled = newValue }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .help("开启后可自动读取 Windows App 保存的电脑；关闭后不访问其他 App 数据，不会再弹授权框，用手动添加或 .rdp 文件即可")
+                Text(state.scanWindowsAppEnabled ? "开启时每次重编重签后 macOS 会重新索要授权" : "已关闭：无需授权，连接来自手动添加 / .rdp")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
                 Spacer()
             }
             // LogPanel 只在 deviceList 的 overlay 里渲染一份（此前此处还有一份 → 双日志窗）

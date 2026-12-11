@@ -22,6 +22,16 @@ final class AppState: ObservableObject {
     @Published var proxyPortText = "7890" {
         didSet { UserDefaults.standard.set(proxyPortText, forKey: "proxyPortText") }
     }
+    /// 是否允许读取 Windows App（Microsoft Remote Desktop）沙盒容器里的连接列表。
+    /// 关闭后完全不触碰别的 App 数据，macOS 就不会再弹
+    /// "ProxyBridge 想访问其他 App 的数据"，连接从手动添加 / .rdp 文件来。
+    @Published var scanWindowsAppEnabled = false {
+        didSet {
+            UserDefaults.standard.set(scanWindowsAppEnabled, forKey: "scanWindowsAppEnabled")
+            // 立刻重扫一次，勾选/取消后列表同步变化
+            refresh()
+        }
+    }
 
     let manager = ProxyManager()
     let scanner = ConnectionScanner()
@@ -34,6 +44,7 @@ final class AppState: ObservableObject {
         proxyModeAuto = UserDefaults.standard.object(forKey: "proxyModeAuto") as? Bool ?? true
         proxyKindHTTP = UserDefaults.standard.bool(forKey: "proxyKindHTTP")
         proxyPortText = UserDefaults.standard.string(forKey: "proxyPortText") ?? "7890"
+        scanWindowsAppEnabled = UserDefaults.standard.bool(forKey: "scanWindowsAppEnabled")
         applyProxySettings()
         // 退出时清理转发器（commands 闭包不能引用 @StateObject，见 ProxyBridgeApp 注释）
         NotificationCenter.default.addObserver(
@@ -147,9 +158,10 @@ final class AppState: ObservableObject {
     func refresh(completion: (([RemoteDevice]) -> Void)? = nil) {
         clash = manager.refreshClash()
         lastClashStatus = clash.status
+        let includeWindowsApp = self.scanWindowsAppEnabled
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let discovered = self.scanner.scanAll()
+            let discovered = self.scanner.scanAll(includeWindowsApp: includeWindowsApp)
             // 手动设备并入（同 host:port 以扫描到的为准）
             let discoveredKeys = Set(discovered.map { "\($0.host):\($0.port)" })
             let manual = self.loadManualDevices().filter { !discoveredKeys.contains("\($0.host):\($0.port)") }
