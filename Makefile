@@ -30,6 +30,9 @@ helper:
 	$(SWIFTC) -target $(TARGET) -sdk $(SDK) -O \
 		-framework Foundation \
 		$(SRC)/Helper/main.swift -o $(BIN)/RDPProxyBridgeHelper
+	# macOS 26 swiftc 默认 ad-hoc 签输出；CI runner（macos-15）不签 → 外层 bundle
+	# codesign 会报 "code object is not signed at all In subcomponent"。显式补签。
+	@codesign --force --sign - $(BIN)/RDPProxyBridgeHelper >/dev/null 2>&1 || true
 	@echo "built: $(BIN)/RDPProxyBridgeHelper"
 
 # .app bundle（App/ 提供 @main，排除 main.swift）
