@@ -22,6 +22,28 @@ struct ProxyBridgeApp: App {
     }
 }
 
+/// 文件日志：NSLog 在 launchd/登录项拉起的进程里实测不进 unified log（0 条），
+/// 开机诊断必须写盘。路径 ~/Library/Logs/RDPProxyBridge/app.log
+enum AppLog {
+    static func write(_ msg: String) {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/RDPProxyBridge", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("app.log")
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm:ss.SSS"
+        let line = "\(fmt.string(from: Date())) pid=\(ProcessInfo.processInfo.processIdentifier) \(msg)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let fh = try? FileHandle(forWritingTo: url) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            fh.write(data)
+        } else {
+            try? data.write(to: url)
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     // 必须强引用：开机自启时 SwiftUI 可能先建窗再回收，weak 引用会变 nil，
@@ -29,12 +51,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var mainWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppLog.write("didFinishLaunching")
         // 单实例保护：重复启动时让已运行实例置前，自己退出（防止双实例抢端口/状态错乱）。
         // 竞态修复：两个实例几乎同时启动时若都"见对方就退"会互杀双双退出——
         // 只有当对方 pid 比自己小（对方更早启动、是正统实例）时才让位；否则对方是竞争中的新实例，由对方退出。
         let mine = NSRunningApplication.current
         for other in NSWorkspace.shared.runningApplications
         where other.bundleIdentifier == mine.bundleIdentifier && other.processIdentifier != mine.processIdentifier && other.processIdentifier < mine.processIdentifier {
+            AppLog.write("single-instance: yielding to pid \(other.processIdentifier)")
             other.activate()
             NSApp.terminate(nil)
             return
@@ -53,6 +77,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ) { [weak self] note in
             guard let w = note.object as? NSWindow, self?.isMainWindow(w) == true else { return }
             self?.adoptMainWindow()
+        }
+        // 兜底：开机自启时系统可能不把 open 事件送达 SwiftUI（实测登录项启动后
+        // 0 窗口、Dock/菜单点击全空转）。启动 3 秒后仍无主窗口就主动让
+        // LaunchServices 重发打开事件，走 reopen→return true 让系统建窗。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            guard let self else { return }
+            if NSApp.windows.contains(where: self.isMainWindow) == false {
+                AppLog.write("safety-net: no window 3s after launch, re-opening via LaunchServices")
+                self.reopenViaLaunchServices()
+            }
+        }
+    }
+
+    /// 让 LaunchServices 向本应用重发打开事件（rapp/oapp）→ applicationShouldHandleReopen
+    /// 的 return-true 路径由 AppKit/SwiftUI 自建窗口。不依赖任何视图注入的闭包，
+    /// 破解"无窗→无 ContentView→闭包 nil"的死锁。
+    private func reopenViaLaunchServices() {
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL,
+                                           configuration: NSWorkspace.OpenConfiguration()) { _, err in
+            AppLog.write("openApplication callback err=\(String(describing: err))")
         }
     }
 
@@ -88,12 +132,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             mainWindow = w
             w.delegate = self
             w.makeKeyAndOrderFront(nil)
-        } else if let reopen = openMainWindow {
-            // 窗口被彻底释放的兜底：由 SwiftUI 视图注入的 openWindow(id:) 精确重建。
-            // 绝不能发 newDocument: —— 本 app 无 document 架构，会弹
-            // "No document could be created."（用户实测的 Dock 报错根因）。
-            reopen()
+            AppLog.write("showMainWindow: reused window \(w)")
+            return
         }
+        // 窗口被彻底释放的兜底：由 SwiftUI 视图注入的 openWindow(id:) 精确重建。
+        // 绝不能发 newDocument: —— 本 app 无 document 架构，会弹
+        // "No document could be created."（用户实测的 Dock 报错根因）。
+        if let reopen = openMainWindow {
+            AppLog.write("showMainWindow: no live window, using injected openWindow")
+            reopen()
+            // 闭包可能是视图销毁后的过期引用，openWindow 静默失败过（实测）：
+            // 0.6 秒后仍无窗就改走 LaunchServices 重发打开事件。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self else { return }
+                if NSApp.windows.contains(where: self.isMainWindow) == false {
+                    AppLog.write("showMainWindow: openWindow did not create window, falling back to LaunchServices")
+                    self.reopenViaLaunchServices()
+                }
+            }
+            return
+        }
+        // 闭包也是 nil（无窗→ContentView 从未出现→onAppear 没跑过）：
+        // 改走 LaunchServices 重发打开事件，由系统建窗。
+        AppLog.write("showMainWindow: no live window and no closure, re-opening via LaunchServices")
+        reopenViaLaunchServices()
     }
 
     /// SwiftUI 视图通过 @Environment(\.openWindow) 注入的窗口重建闭包
@@ -152,8 +214,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 必须先选好"保留谁"再去重，且只能用仍活着的 mainWindow：
         // 不能去重后再取 titled.first——那个可能正是刚被 close 掉的新窗口（顺序不定）。
         let keep = (mainWindow.flatMap { $0.contentView != nil ? $0 : nil }) ?? titled.first
+        AppLog.write("adoptMainWindow: titled=\(titled.count) keep=\(keep.map { "\($0)" } ?? "nil") windows=\(NSApp.windows.map { "\($0.className):titled=\($0.styleMask.contains(.titled)):vis=\($0.isVisible)" }.joined(separator: ","))")
         if titled.count > 1, let keep = keep {
-            for w in titled where w !== keep { w.close() }
+            for w in titled where w !== keep {
+                AppLog.write("adoptMainWindow: closing duplicate \(w)")
+                w.close()
+            }
         }
         // 每次都重新挂 delegate 并刷新强引用（开窗/关窗后 SwiftUI 可能换 delegate）。
         // 不能 guard mainWindow != nil 提前返回——这正是开机自启时 delegate 丢失的根源。
@@ -173,6 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        AppLog.write("windowShouldClose → orderOut + accessory")
         sender.orderOut(nil)
         // 隐藏后转 accessory：Dock 图标消失，只留菜单栏入口（常驻托盘的标准体验）
         NSApp.setActivationPolicy(.accessory)
@@ -180,15 +247,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // 关键：返回 false，阻止 SwiftUI WindowGroup 在 reopen 时再建一个新窗口。
-        // 我们自己只把已 orderOut 的隐藏窗口重新显示（见 showMainWindow）。
-        // 之前返回 true 时 SwiftUI 仍会开新窗 → 双窗口（实测日志 titled=2）。
-        showMainWindow()
-        // reopen 后异步再清理一次：WindowGroup 若抢先建了第二个窗口，延迟关掉。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.adoptMainWindow()
+        let live = liveMainWindow() != nil
+        AppLog.write("reopen hasVisibleWindows=\(flag) live=\(live)")
+        if live {
+            // 有活窗口（含被 orderOut 隐藏的）：自己显示它，返回 false 阻止
+            // SwiftUI WindowGroup 在 reopen 时再建一个新窗口（实测双窗口根因）。
+            showMainWindow()
+            // reopen 后异步再清理一次：WindowGroup 若抢先建了第二个窗口，延迟关掉。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.adoptMainWindow()
+            }
+            return false
         }
-        return false
+        // 完全无窗（开机自启首开 / 窗口被销毁）：返回 true 让 AppKit/SwiftUI
+        // 自建窗口。之前无条件 return false 把 _reopenWindowsAsNecessary 整个否决，
+        // 正是"开机后 Dock/菜单点击都出不来窗口"的根因。
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
