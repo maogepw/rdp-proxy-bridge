@@ -35,7 +35,60 @@ final class ConnectionScanner {
     /// Windows App（原 Microsoft Remote Desktop）已保存的电脑。
     /// 数据在 App Sandbox 容器的 Core Data 库 ZBOOKMARKENTITY 表，
     /// ZHOSTNAME 可能形如 "host" 或 "host:port"。只读打开，不碰 WAL。
+    ///
+    /// ⚠️ TCC（kTCCServiceSystemPolicyAppData）门控 guarded_open_np：首次访问时系统把授权
+    /// 请求排进 tccd，无人应答则 open 永久阻塞（实测 2026-12-13 开机：扫描线程 100% 卡在
+    /// sqlite3BtreeOpen → unixOpen → guarded_open_np，整条 refresh 管线死亡，
+    /// restoreProxyState 不执行 → 无监听、无 pf 规则）。
+    /// 因此加硬超时：scanTimeout 秒内不返回即视为"未就绪"返回空数组，由上层用
+    /// proxyEnabledMap 兜底恢复桥（AppState.restoreProxyState）。孤儿线程继续等 TCC，
+    /// 授权完成后自然结束；若设了 onDelayedScanComplete 则回调 → 上层重扫，真名替换占位行。
+    private static let scanTimeout: TimeInterval = 6
+
+    private final class ScanBox {
+        var result: [RemoteDevice] = []
+        var timedOut = false
+    }
+
+    private let scanLock = NSLock()
+    private var inFlightScan: ScanBox?
+
+    /// 超时后的孤儿扫描线程完成时回调（即 TCC 授权刚刚放行）。
+    var onDelayedScanComplete: (() -> Void)?
+
     func scanWindowsApp() -> [RemoteDevice] {
+        // 上一次扫描还卡在 TCC → 不再起新线程，直接返回空（防止反复 refresh 堆积阻塞线程）。
+        scanLock.lock()
+        if inFlightScan != nil {
+            scanLock.unlock()
+            AppLog.write("scanWindowsApp: previous scan still pending (TCC), skip")
+            return []
+        }
+        let box = ScanBox()
+        inFlightScan = box
+        scanLock.unlock()
+
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.result = self.scanWindowsAppBlocking()
+            let wasTimedOut: Bool
+            self.scanLock.lock()
+            if self.inFlightScan === box { self.inFlightScan = nil }
+            wasTimedOut = box.timedOut
+            self.scanLock.unlock()
+            sem.signal()
+            if wasTimedOut { self.onDelayedScanComplete?() }
+        }
+        if sem.wait(timeout: .now() + Self.scanTimeout) == .timedOut {
+            scanLock.lock(); box.timedOut = true; scanLock.unlock()
+            AppLog.write("scanWindowsApp TIMEOUT after \(Self.scanTimeout)s (TCC pending) — fallback to persisted map")
+            return []
+        }
+        return box.result
+    }
+
+    /// 真正的库读取（可能被 TCC 授权无限期阻塞；由 scanWindowsApp 的线程调用）。
+    private func scanWindowsAppBlocking() -> [RemoteDevice] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let candidates = [
             "Library/Containers/com.microsoft.rdc.macos/Data/Library/Application Support/com.microsoft.rdc.macos/com.microsoft.rdc.application-data.sqlite",

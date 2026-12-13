@@ -40,6 +40,10 @@ final class AppState: ObservableObject {
 
     init() {
         manager.onLog = { [weak self] m in self?.log(m) }
+        scanner.onDelayedScanComplete = { [weak self] in
+            // TCC 授权刚刚放行（超时孤儿扫描完成）→ 重扫，真设备名替换占位行。
+            DispatchQueue.main.async { self?.refresh() }
+        }
         hijackEnabled = UserDefaults.standard.bool(forKey: "hijackEnabled")
         proxyModeAuto = UserDefaults.standard.object(forKey: "proxyModeAuto") as? Bool ?? true
         proxyKindHTTP = UserDefaults.standard.bool(forKey: "proxyKindHTTP")
@@ -269,6 +273,28 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        // 兜底：proxyEnabledMap 里没匹配到任何扫描到的设备的条目 → 合成占位设备并恢复桥。
+        // 场景：开机时 TCC「访问其他 App 数据」授权未点 → scanWindowsApp 超时返回空 → devices 为空；
+        // 没有这段兜底就无监听、无 pf 规则，Windows App 连不上（实测 2026-12-13 开机后故障）。
+        // 授权点掉后孤儿扫描完成 → onDelayedScanComplete 触发重扫 → 占位行按 host:port 合并被真名替换。
+        let knownKeys = Set(devices.map { "\($0.host):\($0.port)" })
+        let synthStart = devices.count
+        for (key, lp) in map where lp > 0 && !knownKeys.contains(key) {
+            guard let colon = key.lastIndex(of: ":"),
+                  let port = Int(key[key.index(after: colon)...]),
+                  (1...65535).contains(port) else { continue }
+            let host = String(key[..<colon])
+            devices.append(RemoteDevice(name: key, host: host, port: port, username: nil, source: .windowsApp))
+            let idx = devices.count - 1
+            do {
+                let p = try manager.enable(&devices[idx], preferredLocalPort: lp)
+                log("🔄 \(key) → 127.0.0.1:\(p) 已恢复（设备扫描未就绪，按持久化映射恢复）")
+                restored = true
+            } catch {
+                log("⚠️ \(key) 恢复失败: \(error.localizedDescription)")
+            }
+        }
+        if devices.count > synthStart { devices.sort { $0.displayName < $1.displayName } }
         // 劫持持久化为开：无论是否恢复到设备都重发一次 pf 规则，保证「规则 = 当前启用设备」不变量。
         // （helper 开机会恢复旧 rules.json 快照；若本次没有设备被恢复，旧快照会把流量引到无桥端口 → 拒连。）
         _ = restored
