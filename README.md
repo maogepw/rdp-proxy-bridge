@@ -85,7 +85,7 @@ Windows App ──(pf 劫持 或 手动指向 127.0.0.1:1900x)──▶ 桥监�
                                                    目标 RDP 服务器
 ```
 
-`pf` 劫持细节、防回环设计和踩坑记录见 [docs/TECHNICAL.md](docs/TECHNICAL.md)。
+`pf` 劫持细节、防回环设计和踩坑记录见 [docs/TECHNICAL.md](docs/TECHNICAL.md)。AI 二次开发请先读 [AGENTS.md](AGENTS.md)（构建/验证/代码地图/不变量/发布流程一页通）。
 
 ## 目录结构
 
