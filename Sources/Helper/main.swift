@@ -9,6 +9,8 @@
 //                                                   → {"ok":true} | {"ok":false,"error":"…"}
 //   {"cmd":"clear"}                                 → {"ok":true}
 //   {"cmd":"status"}                                → {"ok":true,"nat":"pfctl -s nat 原文"}
+//   {"cmd":"scan","db":"<sqlite 路径>"}              → {"ok":true,"rows":[{列名:值},…]}
+//     （root 读 Windows App 容器库；launchd 守护进程无 responsible app，TCC 不拦）
 //
 // 开机行为：RunAtLoad 启动 → 确保 /etc/pf.conf anchor 在位 → 若上次持久化了
 // 规则（rules.json）则自动重新下发（比 GUI 登录还早，登录前劫持即生效）。
@@ -21,7 +23,12 @@ let kAnchor = "rdp-proxy-bridge"
 let kSockPath = "/var/run/rdp-proxy-bridge.sock"
 let kRulesFile = "/Library/Application Support/RDPProxyBridge/rules.json"
 let kLoopBreakPort = 17890   // 必须与 Forwarder.loopBreakPort 一致
-let kVersion = 2
+let kVersion = 3
+
+/// shell 单引号安全包裹
+func shq(_ s: String) -> String {
+    "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
 
 // MARK: - 基础工具
 
@@ -152,6 +159,27 @@ func handle(_ line: String) -> String {
         let (_, nat) = sh("pfctl -a \(kAnchor) -s nat 2>/dev/null")
         let escaped = nat.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\n", with: "\\n")
         return "{\"ok\":true,\"nat\":\"\(escaped)\"}"
+    case "scan":
+        guard let db = obj["db"] as? String, !db.isEmpty else {
+            return "{\"ok\":false,\"error\":\"missing db\"}"
+        }
+        let sql = "SELECT b.ZFRIENDLYNAME, b.ZHOSTNAME, c.ZUSERNAME FROM ZBOOKMARKENTITY b LEFT JOIN ZCREDENTIALENTITY c ON b.ZCREDENTIAL = c.Z_PK ORDER BY b.Z_PK;"
+        let (st, out) = sh("/usr/bin/sqlite3 -json \(shq(db)) \(shq(sql))")
+        guard st == 0 else {
+            let msg = out.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\"", with: "'")
+            return "{\"ok\":false,\"error\":\"\(msg.prefix(300))\"}"
+        }
+        var rows: [[String: Any]] = []
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let parsed = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [[String: Any]] {
+            rows = parsed
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: ["ok": true, "rows": rows]) else {
+            return "{\"ok\":false,\"error\":\"encode failed\"}"
+        }
+        log("scan \(db) → \(rows.count) rows")
+        return String(data: data, encoding: .utf8) ?? "{\"ok\":false,\"error\":\"utf8\"}"
     default:
         return "{\"ok\":false,\"error\":\"unknown cmd\"}"
     }

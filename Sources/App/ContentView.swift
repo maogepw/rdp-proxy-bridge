@@ -1,12 +1,17 @@
 // App/ContentView.swift — 主界面
 import SwiftUI
 import AppKit
+import Combine
+
+final class ContentViewModel: ObservableObject {
+    @Published var showAddSheet = false
+    @Published var showLogs = false
+}
 
 struct ContentView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.openWindow) private var openWindow
-    @State private var showAddSheet = false
-    @State private var showLogs = false
+    @StateObject private var model = ContentViewModel()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -26,7 +31,7 @@ struct ContentView: View {
             state.start()
         }
         .onDisappear { state.stop() }
-        .sheet(isPresented: $showAddSheet) { AddDeviceSheet() }
+        .sheet(isPresented: $model.showAddSheet) { AddDeviceSheet() }
     }
 
     // MARK: Clash / 上游代理状态栏
@@ -49,8 +54,8 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button { showLogs.toggle() } label: {
-                    Image(systemName: showLogs ? "chevron.up" : "chevron.down")
+                Button { model.showLogs.toggle() } label: {
+                    Image(systemName: model.showLogs ? "chevron.up" : "chevron.down")
                 }
                 .help("日志")
             }
@@ -156,7 +161,7 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if showLogs {
+            if model.showLogs {
                 LogPanel(logs: state.logs)
             }
         }
@@ -182,7 +187,7 @@ struct ContentView: View {
             .help("开启后 Windows App 连设备原地址也会被自动重定向进代理桥（pf rdr，需管理员授权）")
             Spacer()
             Button {
-                showAddSheet = true
+                model.showAddSheet = true
             } label: {
                 Label("添加连接", systemImage: "plus")
             }

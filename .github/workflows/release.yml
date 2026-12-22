@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15-intel  # 免费账号没有 macOS 14 arm64 runner 配额；Intel runner 可用且 SDK 足够编译 macosx14.0 target
+    runs-on: macos-15  # Apple Silicon runner：x86_64 产物以后系统不再支持，改产 arm64；TARGET 仍按 runner 架构自动选
     steps:
       - name: Checkout
         uses: actions/checkout@v4

@@ -98,6 +98,17 @@ final class AppState: ObservableObject {
 
     func start() {
         guard timer == nil else { return }
+        // 启动即保证特权助手为当前版本（旧/缺失时弹一次密码框安装）；
+        // 装完后重扫一次，让 Windows App 设备列表静默填充（TCC 拒绝时走助手 root 读库）。
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let before = PfController.helperVersion()
+            PfController.ensureHelperCurrent()
+            let after = PfController.helperVersion()
+            if before != after {
+                DispatchQueue.main.async { self.refresh() }
+            }
+        }
         refresh { _ in
             self.restoreProxyState()
             // 上次异常退出（崩溃/强杀）可能留下指向死桥的 rdr → 启动时静默检测并清理。
@@ -165,7 +176,7 @@ final class AppState: ObservableObject {
         let includeWindowsApp = self.scanWindowsAppEnabled
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let discovered = self.scanner.scanAll(includeWindowsApp: includeWindowsApp)
+            let discovered = self.scanner.scanAll(includeWindowsApp: includeWindowsApp, autoAdmin: true)
             // 手动设备并入（同 host:port 以扫描到的为准）
             let discoveredKeys = Set(discovered.map { "\($0.host):\($0.port)" })
             let manual = self.loadManualDevices().filter { !discoveredKeys.contains("\($0.host):\($0.port)") }

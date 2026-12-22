@@ -107,6 +107,15 @@ LEFT JOIN ZCREDENTIALENTITY c ON b.ZCREDENTIAL = c.Z_PK
 - `ZHOSTNAME` 可能内嵌 `:端口`（如 `fn139.lhd.xyz:33892`），需 splitHostPort（兼容 IPv6 字面量），缺省 3389。
 - **必须普通 `SQLITE_OPEN_READONLY` 打开**：Windows App 用 WAL 模式，新数据在 `-wal` 里；用 `immutable=1` URI 会跳过 WAL 恢复，读到过期主库（本项目真实踩坑：读出来 0 台设备）。
 - 该路径在 Windows App 的 sandbox 容器内，首次访问可能触发 TCC 弹窗（`kTCCServiceSystemPolicyAppData`："ProxyBridge 想访问其他 App 的数据"）阻塞——扫描放后台线程（`DispatchQueue.global(qos:.userInitiated)`），完成回主线程刷新。**注意**：每次重新构建二进制（CDHash 变化）都可能再次触发该授权弹窗；若设备列表突然变 0，先检查是否有被忽略的授权对话框（由 UserNotificationCenter 持有，容易漏看）。点「允许」后设备列表恢复。
+
+### macOS 27.3 授权流程（实测定稿）
+
+27.3 上 TCC 对容器库立即拒绝（`sqlite3_open_v2` result=23）且**不自动弹**文件夹授权框（tccd：`kTCCServiceDeveloperTool does not allow prompting`）；root 也绕不过——密码框（osascript with administrator privileges）与 root LaunchDaemon 助手实测同样 denied（TCC 看 responsible process）。定稿流程（`ConnectionScanner.scanWindowsAppAuto`）：
+
+1. denied 时先 `PfController.tccReset()`（tccutil reset SystemPolicyAppData / SystemPolicyAllFiles，本 app identifier）清掉 ad-hoc 重编后作废的旧授权；
+2. 再触发一次访问尝试让系统弹授权框（「绕过系统保护」=密码 / 「选取文件夹」），后台每 2s 轮询 open 共 60s，授权生效即返回并缓存，免重启；
+3. 60s 无响应则 app 自己弹 NSOpenPanel（powerbox，指向库所在文件夹 `…/Application Support/com.microsoft.rdc.macos`），选中即授权、立即生效；
+4. 选中文件夹存 bookmark（UserDefaults `windowsAppFolderBookmark`），后续启动 `dbCandidates()` 直接命中、免弹；bookmark 失效或 denied 时重走 1–3。
 - `.rdp` 目录模式扫描用 `contentsOfDirectory` 逐层遍历，`maxDepth=2` 严格限制层级（早期用 `enumerator` 自身递归导致 depth 恒为 0、把 `~/Documents` 深层开发测试 .rdp 也扫进列表）。
 
 ## 6. GUI（SwiftUI，swiftc 无 Xcode 构建的坑）
@@ -190,7 +199,7 @@ proxybridge help
 |---|---|---|
 | 开关打开但连不上，桥日志无流量 | pf 陈旧状态吞 SYN | `pfctl -k <目标IP>`（apply 已内置） |
 | 全部设备都 bypass（0 连接·0B） | pf 总开关被外部 `pfctl -d` 关掉 | `apply()` 后自动 `pfctl -s info` 检查，未启用则 `pfctl -E`（已自愈） |
-| 全部设备都 bypass（0 连接·0B） | TCC 授权弹窗被忽略 → sqlite 扫描阻塞 → 设备列表空 | 找系统设置里被隐藏的授权对话框，允许「其他 App 数据」访问；重编二进制会再弹 |
+| 全部设备都 bypass（0 连接·0B） | TCC 授权弹窗被忽略 → sqlite 扫描阻塞 → 设备列表空 | 27.3 上系统不自动弹框：app 会自弹文件夹选择器，选中即生效；或看 app.log 的 grant 轮询行 |
 | 重装后端口劫持开关点不动、不弹密码 | osascript 未转义反斜杠导致助手安装瞬间失败 | 已修（先转义 `\` 再转义 `"` + 激活密码框前置 + 失败弹窗） |
 | pass 规则 Evaluations=0 | pf.conf 缺 filter anchor | 补 `anchor "rdp-proxy-bridge"` |
 | 关了劫持反而连不上 | `-F rules` 不清 rdr 残留 | 清空必须用 `-F all`（已修） |

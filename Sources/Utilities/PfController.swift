@@ -108,12 +108,22 @@ final class PfController {
     }
 
     /// 期望的助手版本（与 Helper kVersion 同步）
-    static let expectedHelperVersion = 2
+    static let expectedHelperVersion = 3
+
+    /// 让 root 助手读 Windows App 容器库（launchd 守护进程无 responsible app，TCC 不拦），
+    /// 返回 sqlite3 -json 的原始行。助手不可达/旧版本时 .failure。
+    static func helperScan(dbPath: String, timeoutSec: Int = 10) -> Result<[[String: Any]], Error> {
+        switch helperCall(["cmd": "scan", "db": dbPath], timeoutSec: timeoutSec) {
+        case .success(let r): return .success((r["rows"] as? [[String: Any]]) ?? [])
+        case .failure(let e): return .failure(e)
+        }
+    }
 
     /// 助手版本过旧时重装（升级 app 后系统 helper 不会自动更新——实测坑：旧 helper 缺 pf 自愈）
     static func ensureHelperCurrent() {
-        guard let v = helperVersion(), v < expectedHelperVersion else { return }
-        NSLog("PB-DEBUG ensureHelperCurrent: helper v\(v) < \(expectedHelperVersion)，重装")
+        let v = helperVersion()
+        guard v == nil || v! < expectedHelperVersion else { return }
+        NSLog("PB-DEBUG ensureHelperCurrent: helper v\(v.map(String.init) ?? "none") < \(expectedHelperVersion)，安装/重装")
         _ = installHelper()
     }
 
@@ -192,7 +202,7 @@ final class PfController {
     // MARK: - 管理员 shell（系统密码框）
 
     @discardableResult
-    private static func adminShell(_ script: String) -> Result<String, Error> {
+    static func adminShell(_ script: String) -> Result<String, Error> {
         // 测试便利：设了 PB_ADMIN_PASS 就走 sudo -S（无 GUI 弹窗）；正式运行弹系统密码框
         if let pass = ProcessInfo.processInfo.environment["PB_ADMIN_PASS"], !pass.isEmpty {
             let p = Process()
@@ -232,8 +242,21 @@ final class PfController {
     }
 
     /// shell 单引号安全包裹
-    private static func shQuote(_ s: String) -> String {
+    static func shQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// 清掉本 app 的失效 TCC 授权（ad-hoc 重编后 cdhash 变化会让旧授权作废），
+    /// 让下一次访问尝试重新触发系统授权框。
+    static func tccReset() {
+        let id = Bundle.main.bundleIdentifier ?? "local.yg.rdp-proxy-bridge"
+        for svc in ["SystemPolicyAppData", "SystemPolicyAllFiles"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            p.arguments = ["reset", svc, id]
+            try? p.run()
+            p.waitUntilExit()
+        }
     }
 
     /// 普通 shell（无密码）
